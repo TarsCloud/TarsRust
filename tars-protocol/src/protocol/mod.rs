@@ -23,15 +23,23 @@
 
 mod packet;
 mod consts;
-pub mod queryf;
+pub mod adminf;
+pub mod authf;
+pub mod configf;
 pub mod logf;
+pub mod nodef;
+pub mod notifyf;
+pub mod propertyf;
+pub mod queryf;
 pub mod statf;
+pub mod tup;
 
 pub use packet::{RequestPacket, ResponsePacket};
 pub use consts::*;
 pub use queryf::EndpointF;
 pub use logf::LogInfo;
-pub use statf::{StatMicMsgHead, StatMicMsgBody, StatInfo};
+pub use statf::{ProxyInfo, StatInfo, StatMicMsgBody, StatMicMsgHead, StatSampleMsg};
+pub use tup::UniAttribute;
 
 use tars_core::{Result, codec};
 
@@ -67,7 +75,7 @@ impl Protocol for TarsProtocol {
     }
 
     fn response_unpack(&self, pkg: &[u8]) -> Result<ResponsePacket> {
-        ResponsePacket::decode(pkg)
+        ResponsePacket::decode_framed(pkg)
     }
 }
 

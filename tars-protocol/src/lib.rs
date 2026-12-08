@@ -6,9 +6,10 @@ pub mod endpoint;
 pub mod protocol;
 
 pub use endpoint::{
-    parse_endpoint_string, parse_obj_name, Endpoint, ServantInstance, WeightType,
+    from_endpoint_f, is_equal, parse_endpoint_string, parse_obj_name, to_endpoint_f, AuthType,
+    Endpoint, ServantInstance, WeightType,
 };
 pub use protocol::{
-    EndpointF, LogInfo, PacketType, RequestPacket, ResponsePacket, StatInfo, StatMicMsgBody,
-    StatMicMsgHead, TarsVersion, TransportProtocol,
+    EndpointF, LogInfo, PacketType, ProxyInfo, RequestPacket, ResponsePacket, StatInfo,
+    StatMicMsgBody, StatMicMsgHead, StatSampleMsg, TarsVersion, TransportProtocol, UniAttribute,
 };

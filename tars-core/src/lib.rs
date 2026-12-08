@@ -7,5 +7,5 @@ pub mod consts;
 pub mod context;
 pub mod error;
 
-pub use context::Context;
+pub use context::{ClientHash, Context, CurrentState};
 pub use error::{Result, TarsError};

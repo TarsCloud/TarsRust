@@ -131,8 +131,8 @@ impl<'a> Reader<'a> {
         Self::read_head_from_cursor(&mut self.cursor)
     }
 
-    /// Skip to a specific tag, returning the type if found
-    fn skip_to_tag(&mut self, target_tag: u8) -> Result<Option<Head>> {
+    /// Skip to a specific tag, returning the head if found
+    pub fn skip_to_tag(&mut self, target_tag: u8) -> Result<Option<Head>> {
         while self.has_more() {
             let head = self.peek_head()?;
 
@@ -216,7 +216,13 @@ impl<'a> Reader<'a> {
             TarsType::StructEnd => {}
             TarsType::ZeroTag => {}
             TarsType::SimpleList => {
-                let _inner_head = self.read_head()?;
+                let inner_head = self.read_head()?;
+                if inner_head.ty != TarsType::Byte || inner_head.tag != 0 {
+                    return Err(TarsError::Codec(format!(
+                        "invalid simple list inner head: type={:?}, tag={}",
+                        inner_head.ty, inner_head.tag
+                    )));
+                }
                 let raw_len = self.read_int32(0, true)?;
                 let len = self.check_len(raw_len, 1)?;
                 self.advance(len)?;
@@ -249,19 +255,25 @@ impl<'a> Reader<'a> {
         self.skip_to_struct_end_depth(0)
     }
 
-    /// Read int8 value
-    pub fn read_int8(&mut self, tag: u8, require: bool) -> Result<i8> {
+    /// Read int8 value into `val`. Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_int8_into(&mut self, val: &mut i8, tag: u8, require: bool) -> Result<bool> {
         match self.skip_to_tag(tag)? {
             None => {
                 if require {
                     Err(TarsError::Codec(format!("required tag {} not found", tag)))
                 } else {
-                    Ok(0)
+                    Ok(false)
                 }
             }
             Some(head) => match head.ty {
-                TarsType::ZeroTag => Ok(0),
-                TarsType::Byte => self.cursor.read_i8().map_err(codec_eof),
+                TarsType::ZeroTag => {
+                    *val = 0;
+                    Ok(true)
+                }
+                TarsType::Byte => {
+                    *val = self.cursor.read_i8().map_err(codec_eof)?;
+                    Ok(true)
+                }
                 _ => Err(TarsError::Codec(format!(
                     "type mismatch for int8: {:?}",
                     head.ty
@@ -270,20 +282,36 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Read int16 value
-    pub fn read_int16(&mut self, tag: u8, require: bool) -> Result<i16> {
+    /// Read int8 value
+    pub fn read_int8(&mut self, tag: u8, require: bool) -> Result<i8> {
+        let mut val = 0i8;
+        self.read_int8_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read int16 value into `val`. Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_int16_into(&mut self, val: &mut i16, tag: u8, require: bool) -> Result<bool> {
         match self.skip_to_tag(tag)? {
             None => {
                 if require {
                     Err(TarsError::Codec(format!("required tag {} not found", tag)))
                 } else {
-                    Ok(0)
+                    Ok(false)
                 }
             }
             Some(head) => match head.ty {
-                TarsType::ZeroTag => Ok(0),
-                TarsType::Byte => Ok(self.cursor.read_i8().map_err(codec_eof)? as i16),
-                TarsType::Short => self.cursor.read_i16::<BigEndian>().map_err(codec_eof),
+                TarsType::ZeroTag => {
+                    *val = 0;
+                    Ok(true)
+                }
+                TarsType::Byte => {
+                    *val = self.cursor.read_i8().map_err(codec_eof)? as i16;
+                    Ok(true)
+                }
+                TarsType::Short => {
+                    *val = self.cursor.read_i16::<BigEndian>().map_err(codec_eof)?;
+                    Ok(true)
+                }
                 _ => Err(TarsError::Codec(format!(
                     "type mismatch for int16: {:?}",
                     head.ty
@@ -292,21 +320,40 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Read int32 value
-    pub fn read_int32(&mut self, tag: u8, require: bool) -> Result<i32> {
+    /// Read int16 value
+    pub fn read_int16(&mut self, tag: u8, require: bool) -> Result<i16> {
+        let mut val = 0i16;
+        self.read_int16_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read int32 value into `val`. Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_int32_into(&mut self, val: &mut i32, tag: u8, require: bool) -> Result<bool> {
         match self.skip_to_tag(tag)? {
             None => {
                 if require {
                     Err(TarsError::Codec(format!("required tag {} not found", tag)))
                 } else {
-                    Ok(0)
+                    Ok(false)
                 }
             }
             Some(head) => match head.ty {
-                TarsType::ZeroTag => Ok(0),
-                TarsType::Byte => Ok(self.cursor.read_i8().map_err(codec_eof)? as i32),
-                TarsType::Short => Ok(self.cursor.read_i16::<BigEndian>().map_err(codec_eof)? as i32),
-                TarsType::Int => self.cursor.read_i32::<BigEndian>().map_err(codec_eof),
+                TarsType::ZeroTag => {
+                    *val = 0;
+                    Ok(true)
+                }
+                TarsType::Byte => {
+                    *val = self.cursor.read_i8().map_err(codec_eof)? as i32;
+                    Ok(true)
+                }
+                TarsType::Short => {
+                    *val = self.cursor.read_i16::<BigEndian>().map_err(codec_eof)? as i32;
+                    Ok(true)
+                }
+                TarsType::Int => {
+                    *val = self.cursor.read_i32::<BigEndian>().map_err(codec_eof)?;
+                    Ok(true)
+                }
                 _ => Err(TarsError::Codec(format!(
                     "type mismatch for int32: {:?}",
                     head.ty
@@ -315,22 +362,44 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Read int64 value
-    pub fn read_int64(&mut self, tag: u8, require: bool) -> Result<i64> {
+    /// Read int32 value
+    pub fn read_int32(&mut self, tag: u8, require: bool) -> Result<i32> {
+        let mut val = 0i32;
+        self.read_int32_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read int64 value into `val`. Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_int64_into(&mut self, val: &mut i64, tag: u8, require: bool) -> Result<bool> {
         match self.skip_to_tag(tag)? {
             None => {
                 if require {
                     Err(TarsError::Codec(format!("required tag {} not found", tag)))
                 } else {
-                    Ok(0)
+                    Ok(false)
                 }
             }
             Some(head) => match head.ty {
-                TarsType::ZeroTag => Ok(0),
-                TarsType::Byte => Ok(self.cursor.read_i8().map_err(codec_eof)? as i64),
-                TarsType::Short => Ok(self.cursor.read_i16::<BigEndian>().map_err(codec_eof)? as i64),
-                TarsType::Int => Ok(self.cursor.read_i32::<BigEndian>().map_err(codec_eof)? as i64),
-                TarsType::Long => self.cursor.read_i64::<BigEndian>().map_err(codec_eof),
+                TarsType::ZeroTag => {
+                    *val = 0;
+                    Ok(true)
+                }
+                TarsType::Byte => {
+                    *val = self.cursor.read_i8().map_err(codec_eof)? as i64;
+                    Ok(true)
+                }
+                TarsType::Short => {
+                    *val = self.cursor.read_i16::<BigEndian>().map_err(codec_eof)? as i64;
+                    Ok(true)
+                }
+                TarsType::Int => {
+                    *val = self.cursor.read_i32::<BigEndian>().map_err(codec_eof)? as i64;
+                    Ok(true)
+                }
+                TarsType::Long => {
+                    *val = self.cursor.read_i64::<BigEndian>().map_err(codec_eof)?;
+                    Ok(true)
+                }
                 _ => Err(TarsError::Codec(format!(
                     "type mismatch for int64: {:?}",
                     head.ty
@@ -339,37 +408,88 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Read int64 value
+    pub fn read_int64(&mut self, tag: u8, require: bool) -> Result<i64> {
+        let mut val = 0i64;
+        self.read_int64_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read uint8 value into `val` (TARS wire format widens unsigned byte into int16).
+    /// Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_uint8_into(&mut self, val: &mut u8, tag: u8, require: bool) -> Result<bool> {
+        let mut n = *val as i16;
+        if !self.read_int16_into(&mut n, tag, require)? {
+            return Ok(false);
+        }
+        *val = u8::try_from(n).map_err(|_| TarsError::Codec(format!("uint8 out of range: {}", n)))?;
+        Ok(true)
+    }
+
     /// Read uint8 value (TARS wire format widens unsigned byte into int16)
     pub fn read_uint8(&mut self, tag: u8, require: bool) -> Result<u8> {
-        let v = self.read_int16(tag, require)?;
-        u8::try_from(v).map_err(|_| TarsError::Codec(format!("uint8 out of range: {}", v)))
+        let mut val = 0u8;
+        self.read_uint8_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read uint16 value into `val` (TARS wire format widens unsigned short into int32).
+    /// Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_uint16_into(&mut self, val: &mut u16, tag: u8, require: bool) -> Result<bool> {
+        let mut n = *val as i32;
+        if !self.read_int32_into(&mut n, tag, require)? {
+            return Ok(false);
+        }
+        *val = u16::try_from(n)
+            .map_err(|_| TarsError::Codec(format!("uint16 out of range: {}", n)))?;
+        Ok(true)
     }
 
     /// Read uint16 value (TARS wire format widens unsigned short into int32)
     pub fn read_uint16(&mut self, tag: u8, require: bool) -> Result<u16> {
-        let v = self.read_int32(tag, require)?;
-        u16::try_from(v).map_err(|_| TarsError::Codec(format!("uint16 out of range: {}", v)))
+        let mut val = 0u16;
+        self.read_uint16_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read uint32 value into `val` (TARS wire format widens unsigned int into int64).
+    /// Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_uint32_into(&mut self, val: &mut u32, tag: u8, require: bool) -> Result<bool> {
+        let mut n = *val as i64;
+        if !self.read_int64_into(&mut n, tag, require)? {
+            return Ok(false);
+        }
+        *val = u32::try_from(n)
+            .map_err(|_| TarsError::Codec(format!("uint32 out of range: {}", n)))?;
+        Ok(true)
     }
 
     /// Read uint32 value (TARS wire format widens unsigned int into int64)
     pub fn read_uint32(&mut self, tag: u8, require: bool) -> Result<u32> {
-        let v = self.read_int64(tag, require)?;
-        u32::try_from(v).map_err(|_| TarsError::Codec(format!("uint32 out of range: {}", v)))
+        let mut val = 0u32;
+        self.read_uint32_into(&mut val, tag, require)?;
+        Ok(val)
     }
 
-    /// Read float value
-    pub fn read_float(&mut self, tag: u8, require: bool) -> Result<f32> {
+    /// Read float value into `val`. Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_float_into(&mut self, val: &mut f32, tag: u8, require: bool) -> Result<bool> {
         match self.skip_to_tag(tag)? {
             None => {
                 if require {
                     Err(TarsError::Codec(format!("required tag {} not found", tag)))
                 } else {
-                    Ok(0.0)
+                    Ok(false)
                 }
             }
             Some(head) => match head.ty {
-                TarsType::ZeroTag => Ok(0.0),
-                TarsType::Float => self.cursor.read_f32::<BigEndian>().map_err(codec_eof),
+                TarsType::ZeroTag => {
+                    *val = 0.0;
+                    Ok(true)
+                }
+                TarsType::Float => {
+                    *val = self.cursor.read_f32::<BigEndian>().map_err(codec_eof)?;
+                    Ok(true)
+                }
                 _ => Err(TarsError::Codec(format!(
                     "type mismatch for float: {:?}",
                     head.ty
@@ -378,20 +498,36 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Read double value
-    pub fn read_double(&mut self, tag: u8, require: bool) -> Result<f64> {
+    /// Read float value
+    pub fn read_float(&mut self, tag: u8, require: bool) -> Result<f32> {
+        let mut val = 0.0f32;
+        self.read_float_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read double value into `val`. Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_double_into(&mut self, val: &mut f64, tag: u8, require: bool) -> Result<bool> {
         match self.skip_to_tag(tag)? {
             None => {
                 if require {
                     Err(TarsError::Codec(format!("required tag {} not found", tag)))
                 } else {
-                    Ok(0.0)
+                    Ok(false)
                 }
             }
             Some(head) => match head.ty {
-                TarsType::ZeroTag => Ok(0.0),
-                TarsType::Float => Ok(self.cursor.read_f32::<BigEndian>().map_err(codec_eof)? as f64),
-                TarsType::Double => self.cursor.read_f64::<BigEndian>().map_err(codec_eof),
+                TarsType::ZeroTag => {
+                    *val = 0.0;
+                    Ok(true)
+                }
+                TarsType::Float => {
+                    *val = self.cursor.read_f32::<BigEndian>().map_err(codec_eof)? as f64;
+                    Ok(true)
+                }
+                TarsType::Double => {
+                    *val = self.cursor.read_f64::<BigEndian>().map_err(codec_eof)?;
+                    Ok(true)
+                }
                 _ => Err(TarsError::Codec(format!(
                     "type mismatch for double: {:?}",
                     head.ty
@@ -400,19 +536,44 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Read bool value
-    pub fn read_bool(&mut self, tag: u8, require: bool) -> Result<bool> {
-        Ok(self.read_int8(tag, require)? != 0)
+    /// Read double value
+    pub fn read_double(&mut self, tag: u8, require: bool) -> Result<f64> {
+        let mut val = 0.0f64;
+        self.read_double_into(&mut val, tag, require)?;
+        Ok(val)
     }
 
-    /// Read string value
-    pub fn read_string(&mut self, tag: u8, require: bool) -> Result<String> {
+    /// Read bool value into `val`. Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_bool_into(&mut self, val: &mut bool, tag: u8, require: bool) -> Result<bool> {
+        let mut tmp: i8 = if *val { 1 } else { 0 };
+        if !self.read_int8_into(&mut tmp, tag, require)? {
+            return Ok(false);
+        }
+        *val = tmp != 0;
+        Ok(true)
+    }
+
+    /// Read bool value
+    pub fn read_bool(&mut self, tag: u8, require: bool) -> Result<bool> {
+        let mut val = false;
+        self.read_bool_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read raw string bytes (`String1` / `String4`) into `val` without UTF-8 validation.
+    /// Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_string_bytes_into(
+        &mut self,
+        val: &mut Vec<u8>,
+        tag: u8,
+        require: bool,
+    ) -> Result<bool> {
         match self.skip_to_tag(tag)? {
             None => {
                 if require {
                     Err(TarsError::Codec(format!("required tag {} not found", tag)))
                 } else {
-                    Ok(String::new())
+                    Ok(false)
                 }
             }
             Some(head) => {
@@ -442,30 +603,94 @@ impl<'a> Reader<'a> {
 
                 let mut buf = vec![0u8; len];
                 self.cursor.read_exact(&mut buf).map_err(codec_eof)?;
-                String::from_utf8(buf).map_err(|e| TarsError::Codec(format!("invalid UTF-8: {}", e)))
+                *val = buf;
+                Ok(true)
             }
         }
     }
 
-    /// Read bytes value
-    pub fn read_bytes(&mut self, tag: u8, require: bool) -> Result<Vec<u8>> {
+    /// Read raw string bytes without UTF-8 validation (useful for legacy GBK / non-UTF-8 peers).
+    pub fn read_string_bytes(&mut self, tag: u8, require: bool) -> Result<Vec<u8>> {
+        let mut val = Vec::new();
+        self.read_string_bytes_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read UTF-8 string into `val`. Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_string_into(&mut self, val: &mut String, tag: u8, require: bool) -> Result<bool> {
+        let mut raw = Vec::new();
+        if !self.read_string_bytes_into(&mut raw, tag, require)? {
+            return Ok(false);
+        }
+        *val = String::from_utf8(raw).map_err(|e| TarsError::Codec(format!("invalid UTF-8: {}", e)))?;
+        Ok(true)
+    }
+
+    /// Read string value
+    pub fn read_string(&mut self, tag: u8, require: bool) -> Result<String> {
+        let mut val = String::new();
+        self.read_string_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read string into `val` tolerating non-UTF-8 bytes via `String::from_utf8_lossy`.
+    /// Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_string_lossy_into(
+        &mut self,
+        val: &mut String,
+        tag: u8,
+        require: bool,
+    ) -> Result<bool> {
+        let mut raw = Vec::new();
+        if !self.read_string_bytes_into(&mut raw, tag, require)? {
+            return Ok(false);
+        }
+        *val = String::from_utf8_lossy(&raw).into_owned();
+        Ok(true)
+    }
+
+    /// Read string value tolerating non-UTF-8 bytes via `String::from_utf8_lossy`.
+    pub fn read_string_lossy(&mut self, tag: u8, require: bool) -> Result<String> {
+        let mut val = String::new();
+        self.read_string_lossy_into(&mut val, tag, require)?;
+        Ok(val)
+    }
+
+    /// Read bytes value (`SimpleList` or `List`) into `val`.
+    /// Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    ///
+    /// Validates `SimpleList` inner head (`TarsType::Byte`, `tag == 0`) and `List` element `tag == 0`.
+    /// Accepts `ZeroTag`, `Byte`, and in-range `Short` (`0..=255`) elements inside `List` so both
+    /// `vector<byte>` and `vector<unsigned byte>` decode cleanly.
+    pub fn read_bytes_into(
+        &mut self,
+        val: &mut Vec<u8>,
+        tag: u8,
+        require: bool,
+    ) -> Result<bool> {
         match self.skip_to_tag(tag)? {
             None => {
                 if require {
                     Err(TarsError::Codec(format!("required tag {} not found", tag)))
                 } else {
-                    Ok(Vec::new())
+                    Ok(false)
                 }
             }
             Some(head) => match head.ty {
                 TarsType::SimpleList => {
-                    // Read inner head (should be Byte)
-                    let _inner_head = self.read_head()?;
+                    let inner_head = self.read_head()?;
+                    if inner_head.ty != TarsType::Byte || inner_head.tag != 0 {
+                        return Err(TarsError::Codec(format!(
+                            "invalid simple list inner head: type={:?}, tag={}",
+                            inner_head.ty, inner_head.tag
+                        )));
+                    }
                     let raw_len = self.read_int32(0, true)?;
                     let len = self.check_len(raw_len, 1)?;
                     let mut buf = vec![0u8; len];
                     self.cursor.read_exact(&mut buf).map_err(codec_eof)?;
-                    Ok(buf)
+                    *val = buf;
+                    Ok(true)
                 }
                 TarsType::List => {
                     let raw_len = self.read_int32(0, true)?;
@@ -473,10 +698,23 @@ impl<'a> Reader<'a> {
                     let mut buf = Vec::with_capacity(len);
                     for _ in 0..len {
                         let item_head = self.read_head()?;
+                        if item_head.tag != 0 {
+                            return Err(TarsError::Codec(format!(
+                                "invalid byte array element tag: {} (expected 0)",
+                                item_head.tag
+                            )));
+                        }
                         match item_head.ty {
                             TarsType::ZeroTag => buf.push(0),
                             TarsType::Byte => {
                                 buf.push(self.cursor.read_i8().map_err(codec_eof)? as u8)
+                            }
+                            TarsType::Short => {
+                                let v = self.cursor.read_i16::<BigEndian>().map_err(codec_eof)?;
+                                let b = u8::try_from(v).map_err(|_| {
+                                    TarsError::Codec(format!("uint8 list element out of range: {}", v))
+                                })?;
+                                buf.push(b);
                             }
                             _ => {
                                 return Err(TarsError::Codec(format!(
@@ -486,7 +724,8 @@ impl<'a> Reader<'a> {
                             }
                         }
                     }
-                    Ok(buf)
+                    *val = buf;
+                    Ok(true)
                 }
                 _ => Err(TarsError::Codec(format!(
                     "type mismatch for bytes: {:?}",
@@ -494,6 +733,13 @@ impl<'a> Reader<'a> {
                 ))),
             },
         }
+    }
+
+    /// Read bytes value
+    pub fn read_bytes(&mut self, tag: u8, require: bool) -> Result<Vec<u8>> {
+        let mut val = Vec::new();
+        self.read_bytes_into(&mut val, tag, require)?;
+        Ok(val)
     }
 
     /// Read a map size and prepare for reading key-value pairs
@@ -598,20 +844,51 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Read a string->string map into `val`. Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
+    pub fn read_string_map_into(
+        &mut self,
+        val: &mut std::collections::HashMap<String, String>,
+        tag: u8,
+        require: bool,
+    ) -> Result<bool> {
+        match self.skip_to_tag(tag)? {
+            None => {
+                if require {
+                    Err(TarsError::Codec(format!("required tag {} not found", tag)))
+                } else {
+                    Ok(false)
+                }
+            }
+            Some(head) => {
+                if head.ty != TarsType::Map {
+                    return Err(TarsError::Codec(format!(
+                        "type mismatch for map: {:?}",
+                        head.ty
+                    )));
+                }
+                let size = self.read_int32(0, true)?;
+                self.check_len(size, 2)?;
+                let cap = (size as usize).min(self.remaining() / 2);
+                let mut map = std::collections::HashMap::with_capacity(cap);
+                for _ in 0..size {
+                    let key = self.read_string(0, true)?;
+                    let value = self.read_string(1, true)?;
+                    map.insert(key, value);
+                }
+                *val = map;
+                Ok(true)
+            }
+        }
+    }
+
     /// Read a string->string map
     pub fn read_string_map(
         &mut self,
         tag: u8,
         require: bool,
     ) -> Result<std::collections::HashMap<String, String>> {
-        let size = self.read_map_begin(tag, require)?;
-        let cap = (size as usize).min(self.remaining() / 2);
-        let mut map = std::collections::HashMap::with_capacity(cap);
-        for _ in 0..size {
-            let key = self.read_string(0, true)?;
-            let value = self.read_string(1, true)?;
-            map.insert(key, value);
-        }
+        let mut map = std::collections::HashMap::new();
+        self.read_string_map_into(&mut map, tag, require)?;
         Ok(map)
     }
 }

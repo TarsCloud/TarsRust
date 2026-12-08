@@ -154,21 +154,15 @@ impl Buffer {
         self.write_int64(data as i64, tag)
     }
 
-    /// Write float value
+    /// Write float value (always writes 4-byte IEEE-754 big-endian, matching TarsGo and preserving -0.0)
     pub fn write_float(&mut self, data: f32, tag: u8) -> Result<()> {
-        if data == 0.0 {
-            return self.write_head(TarsType::ZeroTag, tag);
-        }
         self.write_head(TarsType::Float, tag)?;
         self.buf.put_f32(data);
         Ok(())
     }
 
-    /// Write double value
+    /// Write double value (always writes 8-byte IEEE-754 big-endian, matching TarsGo and preserving -0.0)
     pub fn write_double(&mut self, data: f64, tag: u8) -> Result<()> {
-        if data == 0.0 {
-            return self.write_head(TarsType::ZeroTag, tag);
-        }
         self.write_head(TarsType::Double, tag)?;
         self.buf.put_f64(data);
         Ok(())
@@ -179,9 +173,8 @@ impl Buffer {
         self.write_int8(if data { 1 } else { 0 }, tag)
     }
 
-    /// Write string value
-    pub fn write_string(&mut self, data: &str, tag: u8) -> Result<()> {
-        let bytes = data.as_bytes();
+    /// Write raw bytes as a Tars string (`String1` / `String4`).
+    pub fn write_string_bytes(&mut self, bytes: &[u8], tag: u8) -> Result<()> {
         if bytes.len() > 255 {
             self.write_head(TarsType::String4, tag)?;
             self.buf.put_u32(bytes.len() as u32);
@@ -191,6 +184,11 @@ impl Buffer {
         }
         self.buf.extend_from_slice(bytes);
         Ok(())
+    }
+
+    /// Write string value
+    pub fn write_string(&mut self, data: &str, tag: u8) -> Result<()> {
+        self.write_string_bytes(data.as_bytes(), tag)
     }
 
     /// Write bytes value (SimpleList)

@@ -61,8 +61,11 @@ pub const DEFAULT_IDLE_TIMEOUT: u64 = 600000;
 pub const DEFAULT_QUEUE_LEN: usize = 10000;
 pub const DEFAULT_MAX_INVOKE: i32 = 200000;
 
-/// Max package length
-pub const MAX_PACKAGE_LENGTH: u32 = 100 * 1024 * 1024;
+/// Default max package length (10 MiB, aligned with TarsGo `setting.go:122`)
+pub const DEFAULT_MAX_PACKAGE_LENGTH: usize = 10 * 1024 * 1024;
+
+/// Max package length constant (10 MiB default; runtime limit is configurable via `codec::set_max_package_length`)
+pub const MAX_PACKAGE_LENGTH: u32 = DEFAULT_MAX_PACKAGE_LENGTH as u32;
 
 /// Reconnect message
 pub const RECONNECT_MSG: &str = "_reconnect_";
