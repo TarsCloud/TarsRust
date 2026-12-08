@@ -10,6 +10,8 @@ using namespace std;
 using namespace tars;
 using namespace InteropApp;
 
+static std::atomic<tars::Int32> g_onewayCount{0};
+
 class InteropServiceImp : public InteropService
 {
 public:
@@ -107,17 +109,14 @@ public:
         (void)seq;
         (void)note;
         (void)current;
-        onewayCount_.fetch_add(1, std::memory_order_seq_cst);
+        g_onewayCount.fetch_add(1, std::memory_order_seq_cst);
     }
 
     tars::Int32 getOnewayCount(tars::TarsCurrentPtr current) override
     {
         (void)current;
-        return onewayCount_.load(std::memory_order_seq_cst);
+        return g_onewayCount.load(std::memory_order_seq_cst);
     }
-
-private:
-    std::atomic<tars::Int32> onewayCount_{0};
 };
 
 class InteropServer : public Application
