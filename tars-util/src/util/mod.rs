@@ -14,13 +14,15 @@ static REQUEST_ID: AtomicI32 = AtomicI32::new(0);
 /// Generate a unique request ID
 pub fn gen_request_id() -> i32 {
     loop {
-        let current = REQUEST_ID.load(Ordering::SeqCst);
+        let current = REQUEST_ID.load(Ordering::Relaxed);
         let next = if current >= i32::MAX - 1 { 1 } else { current + 1 };
 
-        if REQUEST_ID.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            if next != 0 {
-                return next;
-            }
+        if REQUEST_ID
+            .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+            && next != 0
+        {
+            return next;
         }
     }
 }

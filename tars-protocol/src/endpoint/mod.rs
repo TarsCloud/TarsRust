@@ -124,9 +124,13 @@ impl Endpoint {
         self.get_weight_type() == WeightType::StaticWeight
     }
 
-    /// Get address string "host:port"
+    /// Get address string "host:port" (brackets IPv6 hosts as "[host]:port")
     pub fn address(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
     }
 
     /// Format as endpoint string
@@ -210,9 +214,9 @@ impl ServantInstance {
     }
 }
 
-/// Parse endpoint string like "tcp -h 127.0.0.1 -p 10000 -t 3000"
+/// Parse endpoint string like "tcp -h 127.0.0.1 -p 10000 -t 3000 -w 100 -v 1 -e 0 -s set.a.1"
 pub fn parse_endpoint_string(s: &str) -> Option<Endpoint> {
-    let parts: Vec<&str> = s.trim().split_whitespace().collect();
+    let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.is_empty() {
         return None;
     }
@@ -227,12 +231,18 @@ pub fn parse_endpoint_string(s: &str) -> Option<Endpoint> {
     let mut host = String::new();
     let mut port: u16 = 0;
     let mut timeout: u64 = 3000;
+    let mut grid: i32 = 0;
+    let mut qos: i32 = 0;
+    let mut weight: u32 = 100;
+    let mut weight_type: i16 = WeightType::Loop.as_i16();
+    let mut auth_type: i32 = 0;
+    let mut set_id = String::new();
 
     let mut i = 1;
     while i < parts.len() {
         match parts[i] {
             "-h" if i + 1 < parts.len() => {
-                host = parts[i + 1].to_string();
+                host = parts[i + 1].trim_matches(&['[', ']'][..]).to_string();
                 i += 2;
             }
             "-p" if i + 1 < parts.len() => {
@@ -241,6 +251,30 @@ pub fn parse_endpoint_string(s: &str) -> Option<Endpoint> {
             }
             "-t" if i + 1 < parts.len() => {
                 timeout = parts[i + 1].parse().unwrap_or(3000);
+                i += 2;
+            }
+            "-g" if i + 1 < parts.len() => {
+                grid = parts[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "-q" if i + 1 < parts.len() => {
+                qos = parts[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "-w" if i + 1 < parts.len() => {
+                weight = parts[i + 1].parse().unwrap_or(100);
+                i += 2;
+            }
+            "-v" if i + 1 < parts.len() => {
+                weight_type = parts[i + 1].parse().unwrap_or(WeightType::Loop.as_i16());
+                i += 2;
+            }
+            "-e" if i + 1 < parts.len() => {
+                auth_type = parts[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "-s" if i + 1 < parts.len() => {
+                set_id = parts[i + 1].to_string();
                 i += 2;
             }
             _ => {
@@ -253,13 +287,51 @@ pub fn parse_endpoint_string(s: &str) -> Option<Endpoint> {
         return None;
     }
 
-    Some(Endpoint {
-        host,
-        port,
-        timeout,
-        istcp: proto.as_i32(),
-        ..Default::default()
-    })
+    let mut ep = Endpoint::new(host, port);
+    ep.timeout = timeout;
+    ep.istcp = proto.as_i32();
+    ep.grid = grid;
+    ep.qos = qos;
+    ep.weight = weight;
+    ep.weight_type = weight_type;
+    ep.auth_type = auth_type;
+    ep.set_id = set_id;
+    Some(ep)
+}
+
+/// Split an endpoint list string like "tcp -h ::1 -p 10000:ssl -h 127.0.0.1 -p 10001"
+/// on ':' delimiters that introduce a new endpoint protocol (tcp/udp/ssl),
+/// preserving colons inside IPv6 addresses.
+fn split_endpoint_list(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let rest = s[i + 1..].trim_start();
+            let rest_lower = rest.as_bytes();
+            let is_proto = (rest_lower.len() >= 4
+                && (rest_lower[..3].eq_ignore_ascii_case(b"tcp")
+                    || rest_lower[..3].eq_ignore_ascii_case(b"udp")
+                    || rest_lower[..3].eq_ignore_ascii_case(b"ssl"))
+                && rest_lower[3].is_ascii_whitespace())
+                || (rest_lower.len() == 3
+                    && (rest_lower.eq_ignore_ascii_case(b"tcp")
+                        || rest_lower.eq_ignore_ascii_case(b"udp")
+                        || rest_lower.eq_ignore_ascii_case(b"ssl")));
+            if is_proto {
+                segments.push(s[start..i].trim());
+                start = i + 1;
+            }
+        }
+        i += 1;
+    }
+    if start < s.len() {
+        segments.push(s[start..].trim());
+    }
+    segments
 }
 
 /// Parse object name with endpoints
@@ -269,9 +341,9 @@ pub fn parse_obj_name(obj_name: &str) -> (String, Vec<Endpoint>) {
     let name = parts[0].to_string();
 
     let endpoints = if parts.len() > 1 {
-        parts[1]
-            .split(':')
-            .filter_map(|s| parse_endpoint_string(s.trim()))
+        split_endpoint_list(parts[1])
+            .into_iter()
+            .filter_map(parse_endpoint_string)
             .collect()
     } else {
         Vec::new()

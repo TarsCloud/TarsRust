@@ -42,21 +42,21 @@ impl EndpointF {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut ep = EndpointF::default();
-        ep.host = reader.read_string(0, true)?;
-        ep.port = reader.read_int32(1, true)?;
-        ep.timeout = reader.read_int32(2, true)?;
-        ep.istcp = reader.read_int32(3, true)?;
-        ep.grid = reader.read_int32(4, true)?;
-        ep.groupworkid = reader.read_int32(5, false).unwrap_or(0);
-        ep.grouprealid = reader.read_int32(6, false).unwrap_or(0);
-        ep.set_id = reader.read_string(7, false).unwrap_or_default();
-        ep.qos = reader.read_int32(8, false).unwrap_or(0);
-        ep.bak_flag = reader.read_int32(9, false).unwrap_or(0);
-        ep.weight = reader.read_int32(11, false).unwrap_or(0);
-        ep.weight_type = reader.read_int32(12, false).unwrap_or(0);
-        ep.auth_type = reader.read_int32(13, false).unwrap_or(0);
-        Ok(ep)
+        Ok(EndpointF {
+            host: reader.read_string(0, true)?,
+            port: reader.read_int32(1, true)?,
+            timeout: reader.read_int32(2, true)?,
+            istcp: reader.read_int32(3, true)?,
+            grid: reader.read_int32(4, true)?,
+            groupworkid: reader.read_int32(5, false).unwrap_or(0),
+            grouprealid: reader.read_int32(6, false).unwrap_or(0),
+            set_id: reader.read_string(7, false).unwrap_or_default(),
+            qos: reader.read_int32(8, false).unwrap_or(0),
+            bak_flag: reader.read_int32(9, false).unwrap_or(0),
+            weight: reader.read_int32(11, false).unwrap_or(0),
+            weight_type: reader.read_int32(12, false).unwrap_or(0),
+            auth_type: reader.read_int32(13, false).unwrap_or(0),
+        })
     }
 
     pub fn decode_from_struct(reader: &mut Reader, tag: u8, require: bool) -> Result<Self> {
@@ -71,13 +71,9 @@ impl EndpointF {
 
 /// Decode a vector of EndpointF from reader
 pub fn decode_endpoint_list(reader: &mut Reader, tag: u8, require: bool) -> Result<Vec<EndpointF>> {
-    let mut result = Vec::new();
+    let count = reader.read_list_begin(tag, require)?;
+    let mut result = Vec::with_capacity((count as usize).min(reader.remaining()));
 
-    if !reader.skip_to_list(tag, require)? {
-        return Ok(result);
-    }
-
-    let count = reader.read_int32(0, true)? as usize;
     for _ in 0..count {
         if reader.skip_to_struct_begin(0, true)? {
             let ep = EndpointF::decode(reader)?;

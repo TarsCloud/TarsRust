@@ -101,7 +101,7 @@ impl Application {
         *self.state.read()
     }
 
-    /// Add a servant with protocol handler
+    /// Add a servant with protocol handler (plain TCP)
     pub fn add_servant<H: ServerProtocolHandler + 'static>(
         &self,
         obj_name: &str,
@@ -120,6 +120,17 @@ impl Application {
             .with_queue_cap(server_config.queue_cap)
             .with_tcp_no_delay(server_config.tcp_no_delay);
 
+        self.add_servant_with_config(obj_name, handler, config)
+    }
+
+    /// Add a servant with an explicit `TarsServerConfig` (supports TLS/SSL and custom limits)
+    pub fn add_servant_with_config<H: ServerProtocolHandler + 'static>(
+        &self,
+        obj_name: &str,
+        handler: H,
+        config: TarsServerConfig,
+    ) -> Result<()> {
+        let address = config.address.clone();
         let server = TarsServer::new(Arc::new(handler), config);
 
         self.servers.write().insert(obj_name.to_string(), server);
@@ -165,9 +176,32 @@ impl Application {
         Ok(())
     }
 
-    /// Wait for shutdown signal
+    /// Wait for shutdown signal (Ctrl+C, SIGTERM on Unix, or programmatic shutdown)
     async fn wait_for_shutdown(&self) {
         let mut shutdown_rx = self.shutdown_tx.subscribe();
+
+        #[cfg(unix)]
+        {
+            match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        _ = signal::ctrl_c() => {
+                            info!("Received Ctrl+C, shutting down...");
+                        }
+                        _ = sigterm.recv() => {
+                            info!("Received SIGTERM, shutting down...");
+                        }
+                        _ = shutdown_rx.recv() => {
+                            info!("Received shutdown signal");
+                        }
+                    }
+                    return;
+                }
+                Err(e) => {
+                    error!("Failed to install SIGTERM handler: {}", e);
+                }
+            }
+        }
 
         tokio::select! {
             _ = signal::ctrl_c() => {

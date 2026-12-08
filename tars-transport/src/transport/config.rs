@@ -113,6 +113,8 @@ pub struct TarsServerConfig {
     pub proto: String,
     /// Bind address (e.g., "0.0.0.0:10000")
     pub address: String,
+    /// Max concurrent connections (0 = unlimited)
+    pub max_conn: i32,
     /// Max concurrent invokes
     pub max_invoke: i32,
     /// Accept timeout
@@ -142,6 +144,7 @@ impl Default for TarsServerConfig {
         Self {
             proto: "tcp".to_string(),
             address: "0.0.0.0:10000".to_string(),
+            max_conn: 10000,
             max_invoke: 200000,
             accept_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(60),
@@ -183,6 +186,12 @@ impl TarsServerConfig {
             tls_config: Some(tls_config),
             ..Self::default()
         }
+    }
+
+    /// Set max concurrent connections (0 = unlimited)
+    pub fn with_max_conn(mut self, max: i32) -> Self {
+        self.max_conn = max;
+        self
     }
 
     /// Set max concurrent invokes

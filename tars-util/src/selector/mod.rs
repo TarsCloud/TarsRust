@@ -18,7 +18,7 @@ mod weight;
 pub use roundrobin::RoundRobin;
 pub use random::Random;
 pub use modhash::ModHash;
-pub use consistenthash::ConsistentHash;
+pub use consistenthash::{ConsistentHash, ConsistentHashAlg};
 pub use weight::build_static_weight_list;
 
 use tars_core::Result;
