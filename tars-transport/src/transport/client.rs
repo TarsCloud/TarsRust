@@ -196,6 +196,12 @@ impl TarsClient {
         Ok(())
     }
 
+    /// Increment in-flight invoke count (used to compensate when a server-initiated push
+    /// or `_reconnect_` frame does not correspond to a client RPC response).
+    pub fn inc_invoke_num(&self) {
+        self.invoke_num.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Decrement in-flight invoke count (saturating at 0).
     ///
     /// Useful for callers that cancel/timeout an RPC or send one-way packets via `send()`.

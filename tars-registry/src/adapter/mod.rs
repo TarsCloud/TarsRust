@@ -26,13 +26,15 @@ pub type PushCallback = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 struct PendingResponse {
     tx: oneshot::Sender<ResponsePacket>,
     sent_client: Option<Arc<TarsClient>>,
+    sent_client_id: Option<u64>,
 }
 
 /// Shared state between `AdapterProxy` and its active `AdapterProtocolHandler`.
 struct AdapterShared {
     address: String,
     client_config: TarsClientConfig,
-    client: Arc<RwLock<Arc<TarsClient>>>,
+    /// `(client_id, client)` pair updated atomically on `_reconnect_` swap
+    client: Arc<RwLock<(u64, Arc<TarsClient>)>>,
     active_client_id: Arc<AtomicU64>,
     protocol: Arc<RwLock<Arc<dyn Protocol>>>,
     responses: Arc<DashMap<i32, PendingResponse>>,
@@ -48,14 +50,21 @@ impl AdapterShared {
             responses: Arc::clone(&self.responses),
             push_callback: Arc::clone(&self.push_callback),
             protocol: Arc::clone(&self.protocol),
-            active_client_id: Arc::clone(&self.active_client_id),
         })
+    }
+
+    /// Count how many in-flight responses are currently waiting on `client_id`.
+    fn pending_for_client(&self, client_id: u64) -> i32 {
+        self.responses
+            .iter()
+            .filter(|entry| entry.value().sent_client_id == Some(client_id))
+            .count() as i32
     }
 
     /// Atomically swap the underlying `TarsClient` with a fresh connection and spawn
     /// `old_client.grace_close(idle_timeout)` so in-flight RPCs drain cleanly
     /// (matching `TarsGo/tars/adapter.go:206-216`).
-    fn handle_reconnect(self: &Arc<Self>) {
+    fn handle_reconnect(self: &Arc<Self>, source_client_id: Option<u64>) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
@@ -65,10 +74,18 @@ impl AdapterShared {
         let new_handler = self.new_handler(next_id);
         let new_client = TarsClient::new(&self.address, new_handler, self.client_config.clone());
 
-        let old_client = {
+        let (old_id, old_client) = {
             let mut guard = self.client.write();
-            std::mem::replace(&mut *guard, new_client)
+            std::mem::replace(&mut *guard, (next_id, new_client))
         };
+
+        // Compensate for `TarsClient` decrementing `invoke_num` when receiving the
+        // server-initiated `_reconnect_` frame, so `grace_close` drains all genuinely
+        // in-flight RPCs on `old_client` before closing the socket.
+        let expected_pending = self.pending_for_client(source_client_id.unwrap_or(old_id));
+        if expected_pending > old_client.invoke_count() {
+            old_client.inc_invoke_num();
+        }
 
         let drain_timeout = if self.client_config.idle_timeout.is_zero() {
             Duration::from_millis(consts::DEFAULT_IDLE_TIMEOUT)
@@ -150,13 +167,12 @@ impl AdapterProxy {
                 responses: Arc::clone(&responses),
                 push_callback: Arc::clone(&push_callback),
                 protocol: Arc::clone(&protocol_lock),
-                active_client_id: Arc::clone(&active_client_id),
             });
             let initial_client = TarsClient::new(&address, initial_handler, config.clone());
             AdapterShared {
                 address: address.clone(),
                 client_config: config.clone(),
-                client: Arc::new(RwLock::new(initial_client)),
+                client: Arc::new(RwLock::new((1, initial_client))),
                 active_client_id: Arc::clone(&active_client_id),
                 protocol: Arc::clone(&protocol_lock),
                 responses: Arc::clone(&responses),
@@ -308,7 +324,7 @@ impl AdapterProxy {
 
     /// Return the current active `TarsClient`.
     pub fn client(&self) -> Arc<TarsClient> {
-        Arc::clone(&self.shared.client.read())
+        Arc::clone(&self.shared.client.read().1)
     }
 
     /// Get endpoint
@@ -345,7 +361,10 @@ impl AdapterProxy {
             proto.request_pack(req)?
         };
 
-        let client = self.client();
+        let (client_id, client) = {
+            let guard = self.shared.client.read();
+            (guard.0, Arc::clone(&guard.1))
+        };
         if req.c_packet_type == consts::TARS_ONEWAY {
             client.send_oneway(data).await?;
             return Ok(());
@@ -354,9 +373,10 @@ impl AdapterProxy {
         client.send(data).await?;
 
         // Mark pending response as sent on this exact client so timeout/cancellation
-        // cleanup in `unregister_response` decrements `invoke_num` accurately.
+        // cleanup in `unregister_response` and `on_disconnect` act on the exact owning client.
         if let Some(mut entry) = self.shared.responses.get_mut(&req.i_request_id) {
             entry.sent_client = Some(client);
+            entry.sent_client_id = Some(client_id);
         }
 
         Ok(())
@@ -381,6 +401,7 @@ impl AdapterProxy {
             PendingResponse {
                 tx,
                 sent_client: None,
+                sent_client_id: None,
             },
         );
         rx
@@ -400,7 +421,7 @@ impl AdapterProxy {
 
     /// Handle received response (also processes `_reconnect_` swaps and non-blocking push callbacks)
     pub fn handle_response(&self, response: ResponsePacket) {
-        dispatch_response(&self.shared, response);
+        dispatch_response(&self.shared, response, None);
     }
 
     /// Record success
@@ -529,11 +550,26 @@ impl AdapterProxy {
     }
 }
 
-fn dispatch_response(shared: &Arc<AdapterShared>, response: ResponsePacket) {
+fn dispatch_response(
+    shared: &Arc<AdapterShared>,
+    response: ResponsePacket,
+    source_client_id: Option<u64>,
+) {
     if response.i_request_id == 0 {
         if response.s_result_desc == consts::RECONNECT_MSG {
-            shared.handle_reconnect();
+            shared.handle_reconnect(source_client_id);
             return;
+        }
+        // Restore `invoke_num` if a server-initiated push frame caused a spurious decrement
+        if let Some(cid) = source_client_id {
+            let expected = shared.pending_for_client(cid);
+            let (cur_id, cur_client) = {
+                let guard = shared.client.read();
+                (guard.0, Arc::clone(&guard.1))
+            };
+            if cur_id == cid && expected > cur_client.invoke_count() {
+                cur_client.inc_invoke_num();
+            }
         }
         let callback = shared.push_callback.read().clone();
         if let Some(cb) = callback {
@@ -579,7 +615,6 @@ struct AdapterProtocolHandler {
     responses: Arc<DashMap<i32, PendingResponse>>,
     push_callback: Arc<RwLock<Option<PushCallback>>>,
     protocol: Arc<RwLock<Arc<dyn Protocol>>>,
-    active_client_id: Arc<AtomicU64>,
 }
 
 impl ClientProtocol for AdapterProtocolHandler {
@@ -597,7 +632,7 @@ impl ClientProtocol for AdapterProtocolHandler {
         };
 
         if let Some(shared) = self.shared.upgrade() {
-            dispatch_response(&shared, resp);
+            dispatch_response(&shared, resp, Some(self.client_id));
         } else if resp.i_request_id == 0 && resp.s_result_desc != consts::RECONNECT_MSG {
             if let Some(cb) = self.push_callback.read().clone() {
                 let buf = resp.s_buffer;
@@ -615,11 +650,13 @@ impl ClientProtocol for AdapterProtocolHandler {
     }
 
     fn on_disconnect(&self) {
-        // Only clear pending responses if this handler still belongs to the active TarsClient.
-        // An old client draining via `grace_close` after `_reconnect_` must not disturb the new one.
-        if self.active_client_id.load(Ordering::Acquire) == self.client_id {
-            self.responses.clear();
-        }
+        // Only clear pending responses that were actually sent on this disconnecting client,
+        // so a new client failing to dial during `_reconnect_` never cancels requests still
+        // draining on the old client (and an old client closing never cancels new requests).
+        self.responses.retain(|_, pending| match pending.sent_client_id {
+            Some(cid) => cid != self.client_id,
+            None => true,
+        });
     }
 }
 

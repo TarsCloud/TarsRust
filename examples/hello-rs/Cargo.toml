@@ -16,6 +16,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tars-registry.workspace = true
+tars-util.workspace = true
 
 [[bin]]
 name = "hello-server"

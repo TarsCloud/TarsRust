@@ -588,7 +588,7 @@ impl TarsServer {
         let drain_timeout = self.config.gracedown_timeout;
         let _ = optional_timeout(drain_timeout, writer_handle).await;
 
-        let mut ctx = Context::new();
+        let ctx = Context::new();
         ctx.set_client_ip(addr.ip().to_string());
         ctx.set_client_port(addr.port());
         self.protocol.do_close(&ctx);

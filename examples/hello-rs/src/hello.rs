@@ -8,9 +8,257 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tars_core::{consts, Context, Result, TarsError};
 use tars_core::codec::{Buffer, PackageStatus, Reader, TarsDecode, TarsEncode, TarsStruct, TarsType, parse_package};
-use tars_protocol::protocol::{RequestPacket, ResponsePacket};
+use tars_protocol::protocol::{RequestPacket, ResponsePacket, UniAttribute};
 use tars_rpc::servant::ServantProxy;
+use tars_transport::filter::{DispatchFn, Filters};
 use tars_transport::transport::ServerProtocolHandler;
+
+mod __tars_json {
+    use std::collections::HashMap;
+    use tars_core::{Result, TarsError};
+
+    pub fn escape_str(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\x08' => out.push_str("\\b"),
+                '\x0c' => out.push_str("\\f"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    pub fn fmt_f32(v: f32) -> String {
+        if v.is_finite() { v.to_string() } else { "null".to_string() }
+    }
+
+    pub fn fmt_f64(v: f64) -> String {
+        if v.is_finite() { v.to_string() } else { "null".to_string() }
+    }
+
+    fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    }
+
+    fn parse_string_at(src: &str, start: usize) -> Result<(String, usize)> {
+        let bytes = src.as_bytes();
+        if start >= bytes.len() || bytes[start] != b'"' {
+            return Err(TarsError::Codec("expected JSON string".into()));
+        }
+        let mut i = start + 1;
+        let mut out = String::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                return Ok((out, i + 1));
+            }
+            if b == b'\\' {
+                i += 1;
+                if i >= bytes.len() {
+                    return Err(TarsError::Codec("unterminated JSON escape".into()));
+                }
+                match bytes[i] {
+                    b'"' => { out.push('"'); i += 1; }
+                    b'\\' => { out.push('\\'); i += 1; }
+                    b'/' => { out.push('/'); i += 1; }
+                    b'b' => { out.push('\x08'); i += 1; }
+                    b'f' => { out.push('\x0c'); i += 1; }
+                    b'n' => { out.push('\n'); i += 1; }
+                    b'r' => { out.push('\r'); i += 1; }
+                    b't' => { out.push('\t'); i += 1; }
+                    b'u' => {
+                        if i + 5 > bytes.len() {
+                            return Err(TarsError::Codec("invalid JSON \\u escape".into()));
+                        }
+                        let hex = &src[i + 1..i + 5];
+                        let code = u32::from_str_radix(hex, 16)
+                            .map_err(|_| TarsError::Codec("invalid JSON \\u hex".into()))?;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                        i += 5;
+                    }
+                    other => {
+                        out.push(other as char);
+                        i += 1;
+                    }
+                }
+            } else {
+                let ch = src[i..].chars().next()
+                    .ok_or_else(|| TarsError::Codec("invalid UTF-8 in JSON string".into()))?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        Err(TarsError::Codec("unterminated JSON string".into()))
+    }
+
+    fn skip_value(src: &str, start: usize) -> Result<usize> {
+        let bytes = src.as_bytes();
+        let mut i = skip_ws(bytes, start);
+        if i >= bytes.len() {
+            return Err(TarsError::Codec("unexpected EOF in JSON".into()));
+        }
+        match bytes[i] {
+            b'"' => {
+                let (_, end) = parse_string_at(src, i)?;
+                Ok(end)
+            }
+            b'{' => {
+                i = skip_ws(bytes, i + 1);
+                if i < bytes.len() && bytes[i] == b'}' {
+                    return Ok(i + 1);
+                }
+                loop {
+                    let (_, after_key) = parse_string_at(src, i)?;
+                    i = skip_ws(bytes, after_key);
+                    if i >= bytes.len() || bytes[i] != b':' {
+                        return Err(TarsError::Codec("expected ':' in JSON object".into()));
+                    }
+                    i = skip_value(src, i + 1)?;
+                    i = skip_ws(bytes, i);
+                    if i >= bytes.len() {
+                        return Err(TarsError::Codec("unterminated JSON object".into()));
+                    }
+                    if bytes[i] == b',' {
+                        i = skip_ws(bytes, i + 1);
+                        continue;
+                    }
+                    if bytes[i] == b'}' {
+                        return Ok(i + 1);
+                    }
+                    return Err(TarsError::Codec("expected ',' or '}' in JSON object".into()));
+                }
+            }
+            b'[' => {
+                i = skip_ws(bytes, i + 1);
+                if i < bytes.len() && bytes[i] == b']' {
+                    return Ok(i + 1);
+                }
+                loop {
+                    i = skip_value(src, i)?;
+                    i = skip_ws(bytes, i);
+                    if i >= bytes.len() {
+                        return Err(TarsError::Codec("unterminated JSON array".into()));
+                    }
+                    if bytes[i] == b',' {
+                        i = skip_ws(bytes, i + 1);
+                        continue;
+                    }
+                    if bytes[i] == b']' {
+                        return Ok(i + 1);
+                    }
+                    return Err(TarsError::Codec("expected ',' or ']' in JSON array".into()));
+                }
+            }
+            _ => {
+                while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                Ok(i)
+            }
+        }
+    }
+
+    pub fn parse_object(src: &str) -> Result<HashMap<String, &str>> {
+        let bytes = src.as_bytes();
+        let mut i = skip_ws(bytes, 0);
+        if i >= bytes.len() || bytes[i] != b'{' {
+            return Err(TarsError::Codec("expected JSON object".into()));
+        }
+        i = skip_ws(bytes, i + 1);
+        let mut map = HashMap::new();
+        if i < bytes.len() && bytes[i] == b'}' {
+            return Ok(map);
+        }
+        loop {
+            let (key, after_key) = parse_string_at(src, i)?;
+            i = skip_ws(bytes, after_key);
+            if i >= bytes.len() || bytes[i] != b':' {
+                return Err(TarsError::Codec("expected ':' in JSON object".into()));
+            }
+            let val_start = skip_ws(bytes, i + 1);
+            let val_end = skip_value(src, val_start)?;
+            map.insert(key, src[val_start..val_end].trim());
+            i = skip_ws(bytes, val_end);
+            if i >= bytes.len() {
+                return Err(TarsError::Codec("unterminated JSON object".into()));
+            }
+            if bytes[i] == b',' {
+                i = skip_ws(bytes, i + 1);
+                continue;
+            }
+            if bytes[i] == b'}' {
+                return Ok(map);
+            }
+            return Err(TarsError::Codec("expected ',' or '}' in JSON object".into()));
+        }
+    }
+
+    pub fn parse_array(src: &str) -> Result<Vec<&str>> {
+        let bytes = src.as_bytes();
+        let mut i = skip_ws(bytes, 0);
+        if i >= bytes.len() || bytes[i] != b'[' {
+            return Err(TarsError::Codec("expected JSON array".into()));
+        }
+        i = skip_ws(bytes, i + 1);
+        let mut items = Vec::new();
+        if i < bytes.len() && bytes[i] == b']' {
+            return Ok(items);
+        }
+        loop {
+            let val_start = skip_ws(bytes, i);
+            let val_end = skip_value(src, val_start)?;
+            items.push(src[val_start..val_end].trim());
+            i = skip_ws(bytes, val_end);
+            if i >= bytes.len() {
+                return Err(TarsError::Codec("unterminated JSON array".into()));
+            }
+            if bytes[i] == b',' {
+                i = skip_ws(bytes, i + 1);
+                continue;
+            }
+            if bytes[i] == b']' {
+                return Ok(items);
+            }
+            return Err(TarsError::Codec("expected ',' or ']' in JSON array".into()));
+        }
+    }
+
+    pub fn parse_str(src: &str) -> Result<String> {
+        let trimmed = src.trim();
+        let (s, _) = parse_string_at(trimmed, 0)?;
+        Ok(s)
+    }
+
+    pub fn parse_bool(src: &str) -> Result<bool> {
+        match src.trim() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            other => Err(TarsError::Codec(format!("invalid JSON bool: {}", other))),
+        }
+    }
+
+    pub fn parse_num<T: std::str::FromStr>(src: &str) -> Result<T> {
+        src.trim()
+            .parse::<T>()
+            .map_err(|_| TarsError::Codec(format!("invalid JSON number: {}", src.trim())))
+    }
+}
 
 pub mod test_app {
     use super::*;
@@ -37,13 +285,49 @@ pub mod test_app {
         }
 
         pub async fn hello(&self, ctx: Context, no: i32, name: String) -> Result<String> {
+            let mut __req_context = ctx.req_context();
+            let mut __req_status = ctx.req_status();
+            self.hello_with_context(ctx, no, name, &mut __req_context, &mut __req_status).await
+        }
+
+        pub async fn hello_with_context(&self, ctx: Context, no: i32, name: String, req_context: &mut HashMap<String, String>, req_status: &mut HashMap<String, String>) -> Result<String> {
             let mut __buf = Buffer::new();
             no.encode(&mut __buf, 1)?;
             name.encode(&mut __buf, 2)?;
-            let __resp = self.proxy.invoke(ctx, "hello", __buf.to_bytes(), HashMap::new(), HashMap::new()).await?;
+            let mut __send_ctx = ctx.req_context();
+            for (__k, __v) in req_context.iter() {
+                __send_ctx.insert(__k.clone(), __v.clone());
+            }
+            let mut __send_status = ctx.req_status();
+            for (__k, __v) in req_status.iter() {
+                __send_status.insert(__k.clone(), __v.clone());
+            }
+            let __resp = self.proxy.invoke(ctx.clone(), "hello", __buf.to_bytes(), __send_status, __send_ctx).await?;
+            ctx.set_res_status(__resp.status.clone());
+            ctx.set_res_context(__resp.context.clone());
+            *req_status = __resp.status.clone();
+            *req_context = __resp.context.clone();
             let mut __reader = Reader::new(&__resp.s_buffer);
-            let __ret: String = <String as TarsDecode>::decode(&mut __reader, 0, true)?;
+            let mut __ret: String = Default::default();
+            __reader.read_string_into(&mut __ret, 0, true)?;
             Ok(__ret)
+        }
+
+        pub async fn hello_oneway(&self, ctx: Context, no: i32, name: String) -> Result<()> {
+            let __req_context = ctx.req_context();
+            let __req_status = ctx.req_status();
+            self.hello_oneway_with_context(ctx, no, name, __req_context, __req_status).await
+        }
+
+        pub async fn hello_oneway_with_context(&self, ctx: Context, no: i32, name: String, req_context: HashMap<String, String>, req_status: HashMap<String, String>) -> Result<()> {
+            let mut __buf = Buffer::new();
+            no.encode(&mut __buf, 1)?;
+            name.encode(&mut __buf, 2)?;
+            let mut __send_ctx = ctx.req_context();
+            __send_ctx.extend(req_context);
+            let mut __send_status = ctx.req_status();
+            __send_status.extend(req_status);
+            self.proxy.invoke_oneway(ctx, "hello", __buf.to_bytes(), __send_status, __send_ctx).await
         }
     }
 
@@ -51,30 +335,109 @@ pub mod test_app {
     /// implements `ServerProtocolHandler` for use with `Application::add_servant`.
     pub struct HelloServant<T: Hello> {
         inner: Arc<T>,
+        filters: Option<Arc<Filters>>,
     }
 
     impl<T: Hello> HelloServant<T> {
         pub fn new(inner: T) -> Self {
-            Self { inner: Arc::new(inner) }
+            Self { inner: Arc::new(inner), filters: None }
         }
 
         pub fn from_arc(inner: Arc<T>) -> Self {
-            Self { inner }
+            Self { inner, filters: None }
         }
 
-        async fn __dispatch(&self, ctx: &mut Context, __req: &RequestPacket) -> Result<Vec<u8>> {
-            match __req.s_func_name.as_str() {
+        pub fn with_filters(mut self, filters: Arc<Filters>) -> Self {
+            self.filters = Some(filters);
+            self
+        }
+
+        pub fn set_filters(&mut self, filters: Arc<Filters>) {
+            self.filters = Some(filters);
+        }
+
+        pub fn inner(&self) -> &Arc<T> {
+            &self.inner
+        }
+
+        pub async fn dispatch(&self, ctx: &mut Context, __req: &RequestPacket) -> Result<ResponsePacket> {
+            Self::__dispatch_inner(&self.inner, ctx, __req).await
+        }
+
+        async fn __dispatch_inner(inner: &Arc<T>, ctx: &mut Context, __req: &RequestPacket) -> Result<ResponsePacket> {
+            let __out_bytes = match __req.s_func_name.as_str() {
                 "hello" => {
-                    let mut __reader = Reader::new(&__req.s_buffer);
-                    let no: i32 = <i32 as TarsDecode>::decode(&mut __reader, 1, true)?;
-                    let name: String = <String as TarsDecode>::decode(&mut __reader, 2, true)?;
-                    let __ret = self.inner.hello(ctx, no, name).await?;
-                    let mut __out = Buffer::new();
-                    __ret.encode(&mut __out, 0)?;
-                    Ok(__out.to_bytes())
+                    let mut no: i32 = Default::default();
+                    let mut name: String = Default::default();
+                    match __req.i_version {
+                        consts::TARS_VERSION => {
+                            let mut __reader = Reader::new(&__req.s_buffer);
+                            __reader.read_int32_into(&mut no, 1, true)?;
+                            __reader.read_string_into(&mut name, 2, true)?;
+                        }
+                        consts::TUP_VERSION => {
+                            let mut __reader = Reader::new(&__req.s_buffer);
+                            let __req_tup = UniAttribute::decode(&mut __reader)?;
+                            let __tup_bytes = __req_tup.get_buffer("no")?;
+                            let mut __tup_reader = Reader::new(__tup_bytes);
+                            __tup_reader.read_int32_into(&mut no, 0, true)?;
+                            let __tup_bytes = __req_tup.get_buffer("name")?;
+                            let mut __tup_reader = Reader::new(__tup_bytes);
+                            __tup_reader.read_string_into(&mut name, 0, true)?;
+                        }
+                        consts::JSON_VERSION => {
+                            let __json_str = std::str::from_utf8(&__req.s_buffer).map_err(|e| TarsError::Codec(format!("invalid UTF-8 JSON request: {}", e)))?;
+                            let __json_obj = __tars_json::parse_object(__json_str)?;
+                            if let Some(__raw) = __json_obj.get("no") {
+                                if __raw.trim() != "null" {
+                                    no = __tars_json::parse_num::<i32>(__raw)?;
+                                }
+                            }
+                            if let Some(__raw) = __json_obj.get("name") {
+                                if __raw.trim() != "null" {
+                                    name = __tars_json::parse_str(__raw)?;
+                                }
+                            }
+                        }
+                        __ver => return Err(TarsError::Codec(format!("unsupported protocol version: {}", __ver))),
+                    }
+                    let __ret = inner.hello(ctx, no, name).await?;
+                    match __req.i_version {
+                        consts::TARS_VERSION => {
+                            let mut __out = Buffer::new();
+                            __ret.encode(&mut __out, 0)?;
+                            __out.to_bytes()
+                        }
+                        consts::TUP_VERSION => {
+                            let mut __rsp_tup = UniAttribute::new();
+                            let mut __ret_buf = Buffer::new();
+                            __ret.encode(&mut __ret_buf, 0)?;
+                            let __ret_bytes = __ret_buf.to_bytes();
+                            __rsp_tup.put_buffer("", __ret_bytes.clone());
+                            __rsp_tup.put_buffer("tars_ret", __ret_bytes);
+                            let mut __out = Buffer::new();
+                            __rsp_tup.encode(&mut __out)?;
+                            __out.to_bytes()
+                        }
+                        consts::JSON_VERSION => {
+                            let mut __s = String::from("{");
+                            __s.push_str("\"tars_ret\":");
+                            __s.push_str(&(__tars_json::escape_str((__ret).as_str())));
+                            __s.push('}');
+                            __s.into_bytes()
+                        }
+                        __ver => return Err(TarsError::Codec(format!("unsupported protocol version: {}", __ver))),
+                    }
                 }
-                __other => Err(TarsError::ServerError { code: consts::TARS_SERVER_NO_FUNC_ERR, message: format!("unknown method: {}", __other) }),
-            }
+                __other => return Err(TarsError::ServerError { code: consts::TARS_SERVER_NO_FUNC_ERR, message: format!("unknown method: {}", __other) }),
+            };
+            Ok(ResponsePacket::success(__req.i_request_id, __out_bytes).with_meta(
+                __req.i_version,
+                __req.c_packet_type,
+                0,
+                ctx.res_status(),
+                ctx.res_context(),
+            ))
         }
     }
 
@@ -85,47 +448,104 @@ pub mod test_app {
         }
 
         async fn invoke(&self, ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {
-            let __req = match RequestPacket::decode(pkg) {
+            let __req = match RequestPacket::decode_framed(pkg) {
                 Ok(r) => r,
                 Err(e) => {
                     return ResponsePacket::error(0, consts::TARS_SERVER_DECODE_ERR, &e.to_string())
                         .encode().unwrap_or_default();
                 }
             };
-            // Populate Context from incoming RequestPacket (context, dyeing, trace, packet type, timeout)
+            // Populate Context from incoming RequestPacket
             ctx.set_packet_type(__req.c_packet_type);
-            if __req.i_timeout > 0 {
-                ctx.set_timeout(std::time::Duration::from_millis(__req.i_timeout as u64));
+            if __req.i_timeout > 0 && !ctx.is_expired() {
+                let __now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                let __recv_ts = ctx.recv_pkg_ts();
+                let __elapsed_ms = if __recv_ts > 0 { (__now_ms - __recv_ts).max(0) } else { 0 };
+                let __remaining_ms = (__req.i_timeout as i64) - __elapsed_ms;
+                let __req_dur = if __remaining_ms <= 0 {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_millis(__remaining_ms as u64)
+                };
+                match ctx.remaining() {
+                    Some(__existing) if __existing <= __req_dur => {}
+                    _ => ctx.set_timeout(__req_dur),
+                }
             }
-            for (__k, __v) in &__req.context {
-                ctx.set(__k.clone(), __v.clone());
+            if __req.has_message_type(consts::TARS_MESSAGE_TYPE_DYED) {
+                if let Some(__dye) = __req.status.get(consts::STATUS_DYED_KEY) {
+                    ctx.set_dyeing_key(__dye.clone());
+                }
             }
-            if let Some(__dye) = __req.status.get(consts::STATUS_DYED_KEY) {
-                ctx.set_dyeing_key(__dye.clone());
+            if __req.has_message_type(consts::TARS_MESSAGE_TYPE_TRACE) {
+                if let Some(__trace) = __req.status.get(consts::STATUS_TRACE_KEY) {
+                    ctx.set_trace_key(__trace.clone());
+                }
             }
-            if let Some(__trace) = __req.status.get(consts::STATUS_TRACE_KEY) {
-                ctx.set_trace_key(__trace.clone());
-            }
-            let __request_id = __req.i_request_id;
+            ctx.set_req_status(__req.status.clone());
+            ctx.set_req_context(__req.context.clone());
             let __oneway = __req.is_oneway();
-            let __res = self.__dispatch(ctx, &__req).await;
+            // Check queue timeout before dispatching
+            if ctx.is_expired() {
+                if __oneway {
+                    return Vec::new();
+                }
+                return ResponsePacket::error(__req.i_request_id, consts::TARS_SERVER_QUEUE_TIMEOUT, "server invoke timeout")
+                    .with_meta(__req.i_version, __req.c_packet_type, 0, ctx.res_status(), ctx.res_context())
+                    .encode_auto().unwrap_or_default();
+            }
+            // Intercept tars_ping directly at protocol layer
+            if __req.s_func_name == "tars_ping" {
+                if __oneway {
+                    return Vec::new();
+                }
+                return ResponsePacket::success(__req.i_request_id, Vec::new())
+                    .with_meta(__req.i_version, __req.c_packet_type, 0, HashMap::new(), HashMap::new())
+                    .encode_auto().unwrap_or_default();
+            }
+            let __res = if let Some(ref __filters) = self.filters {
+                if __filters.has_server_filters() {
+                    let __inner_for_disp = Arc::clone(&self.inner);
+                    let __disp: DispatchFn = Arc::new(move |mut __c, _imp, __r, _with_ctx| {
+                        let __inner = Arc::clone(&__inner_for_disp);
+                        Box::pin(async move {
+                            Self::__dispatch_inner(&__inner, &mut __c, &__r).await
+                        })
+                    });
+                    let __chain = __filters.build_server_filter(Arc::clone(&__disp));
+                    let __imp: Arc<dyn std::any::Any + Send + Sync> = self.inner.clone();
+                    __chain(ctx.clone(), __disp, __imp, __req.clone(), true).await
+                } else {
+                    self.dispatch(ctx, &__req).await
+                }
+            } else {
+                self.dispatch(ctx, &__req).await
+            };
             if __oneway {
                 return Vec::new();
             }
             match __res {
-                Ok(__buf) => ResponsePacket::success(__request_id, __buf).encode().unwrap_or_default(),
-                Err(TarsError::ServerError { code, message }) => ResponsePacket::error(__request_id, code, &message).encode().unwrap_or_default(),
-                Err(e) => ResponsePacket::error(__request_id, consts::TARS_SERVER_UNKNOWN_ERR, &e.to_string()).encode().unwrap_or_default(),
+                Ok(__resp) => __resp.encode_auto().unwrap_or_default(),
+                Err(__e) => ResponsePacket::error(__req.i_request_id, __e.error_code(), &__e.to_string())
+                    .with_meta(__req.i_version, __req.c_packet_type, 0, ctx.res_status(), ctx.res_context())
+                    .encode_auto().unwrap_or_default(),
             }
         }
 
         fn invoke_timeout(&self, pkg: &[u8]) -> Vec<u8> {
-            let __id = RequestPacket::decode(pkg).map(|r| r.i_request_id).unwrap_or(0);
-            ResponsePacket::timeout(__id).encode().unwrap_or_default()
+            match RequestPacket::decode_framed(pkg).or_else(|_| RequestPacket::decode(pkg)) {
+                Ok(__req) => ResponsePacket::timeout(__req.i_request_id)
+                    .with_meta(__req.i_version, __req.c_packet_type, 0, HashMap::new(), HashMap::new())
+                    .encode_auto().unwrap_or_default(),
+                Err(_) => ResponsePacket::timeout(0).encode().unwrap_or_default(),
+            }
         }
 
         fn get_close_msg(&self) -> Vec<u8> {
-            Vec::new()
+            ResponsePacket::close_msg().encode().unwrap_or_default()
         }
 
         fn do_close(&self, _ctx: &Context) {}

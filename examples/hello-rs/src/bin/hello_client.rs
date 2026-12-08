@@ -18,11 +18,24 @@ async fn main() -> Result<()> {
     let client = HelloProxy::new(proxy);
 
     for (no, name) in [(1, "alice"), (2, "bob"), (42, "world")] {
+        let ctx = Context::new();
         let reply = client
-            .hello(Context::new(), no, name.to_string())
+            .hello(ctx.clone(), no, name.to_string())
             .await?;
-        println!("hello({}, {:?}) -> {:?}", no, name, reply);
+        println!(
+            "hello({}, {:?}) -> {:?} (server={:?}:{:?}, status={:?})",
+            no,
+            name,
+            reply,
+            ctx.server_ip(),
+            ctx.server_port(),
+            ctx.res_status()
+        );
     }
+
+    client
+        .hello_oneway(Context::new(), 99, "oneway".to_string())
+        .await?;
 
     Ok(())
 }
