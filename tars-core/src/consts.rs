@@ -1,24 +1,41 @@
 //! Constants used throughout the framework
 
-/// Protocol versions
+/// Protocol versions (aligned with official BaseF.tars)
 pub const TARS_VERSION: i16 = 1;
-pub const TUP_VERSION: i16 = 2;
-pub const JSON_VERSION: i16 = 3;
+pub const TUP_VERSION: i16 = 3;
+pub const XML_VERSION: i16 = 4;
+pub const JSON_VERSION: i16 = 5;
 
 /// Packet types
 pub const TARS_NORMAL: i8 = 0;
 pub const TARS_ONEWAY: i8 = 1;
 
-/// Message types
-pub const TARS_MESSAGE_TYPE_NULL: i32 = 0;
-pub const TARS_MESSAGE_TYPE_DYED: i32 = 4;
-pub const TARS_MESSAGE_TYPE_TRACE: i32 = 8;
+/// Message types (bitmask, aligned with official BaseF.tars)
+pub const TARS_MESSAGE_TYPE_NULL: i32 = 0x00;
+pub const TARS_MESSAGE_TYPE_HASH: i32 = 0x01;
+pub const TARS_MESSAGE_TYPE_GRID: i32 = 0x02;
+pub const TARS_MESSAGE_TYPE_DYED: i32 = 0x04;
+pub const TARS_MESSAGE_TYPE_SAMPLE: i32 = 0x08;
+pub const TARS_MESSAGE_TYPE_ASYNC: i32 = 0x10;
+pub const TARS_MESSAGE_TYPE_SET_NAME: i32 = 0x80;
+pub const TARS_MESSAGE_TYPE_TRACE: i32 = 0x100;
 
-/// Return codes
+/// Return codes (aligned with official BaseF.tars)
 pub const TARS_SERVER_SUCCESS: i32 = 0;
 pub const TARS_SERVER_DECODE_ERR: i32 = -1;
-pub const TARS_SERVER_QUEUE_TIMEOUT: i32 = -2;
-pub const TARS_INVOKE_TIMEOUT: i32 = -3;
+pub const TARS_SERVER_ENCODE_ERR: i32 = -2;
+pub const TARS_SERVER_NO_FUNC_ERR: i32 = -3;
+pub const TARS_SERVER_NO_SERVANT_ERR: i32 = -4;
+pub const TARS_SERVER_RESET_GRID: i32 = -5;
+pub const TARS_SERVER_QUEUE_TIMEOUT: i32 = -6;
+pub const TARS_ASYNC_CALL_TIMEOUT: i32 = -7;
+pub const TARS_INVOKE_TIMEOUT: i32 = -7;
+pub const TARS_PROXY_CONNECT_ERR: i32 = -8;
+pub const TARS_SERVER_OVERLOAD: i32 = -9;
+pub const TARS_ADAPTER_NULL: i32 = -10;
+pub const TARS_INVOKE_BY_INVALID_ESET: i32 = -11;
+pub const TARS_CLIENT_DECODE_ERR: i32 = -12;
+pub const TARS_SEND_REQUEST_ERR: i32 = -13;
 pub const TARS_SERVER_UNKNOWN_ERR: i32 = -99;
 
 /// Transport protocols

@@ -62,9 +62,9 @@ impl RequestPacket {
 
     /// Encode to bytes with length prefix
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut buf = Buffer::with_capacity(256);
+        let mut buf = Buffer::with_length_prefix(256);
         self.write_to(&mut buf)?;
-        Ok(buf.to_bytes_with_length())
+        Ok(buf.finish_with_length())
     }
 
     /// Write packet to buffer (without length prefix)
@@ -194,6 +194,15 @@ impl ResponsePacket {
         )
     }
 
+    /// Create an overload response
+    pub fn overload(request_id: i32) -> Self {
+        Self::error(
+            request_id,
+            tars_core::consts::TARS_SERVER_OVERLOAD,
+            "server overload",
+        )
+    }
+
     /// Check if response is successful
     pub fn is_success(&self) -> bool {
         self.i_ret == tars_core::consts::TARS_SERVER_SUCCESS
@@ -201,9 +210,9 @@ impl ResponsePacket {
 
     /// Encode to bytes with length prefix
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut buf = Buffer::with_capacity(256);
+        let mut buf = Buffer::with_length_prefix(256);
         self.write_to(&mut buf)?;
-        Ok(buf.to_bytes_with_length())
+        Ok(buf.finish_with_length())
     }
 
     /// Write packet to buffer (without length prefix)

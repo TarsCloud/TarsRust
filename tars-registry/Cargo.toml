@@ -15,7 +15,5 @@ tokio.workspace = true
 async-trait.workspace = true
 parking_lot.workspace = true
 dashmap.workspace = true
-once_cell.workspace = true
 chrono.workspace = true
 tracing.workspace = true
-crossbeam.workspace = true

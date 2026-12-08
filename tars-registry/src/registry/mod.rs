@@ -61,13 +61,13 @@ impl NodeCircuitBreaker {
 
     /// Check if the node is available
     pub fn is_available(&self) -> bool {
-        if self.available.load(Ordering::SeqCst) {
+        if self.available.load(Ordering::Acquire) {
             return true;
         }
 
         // Check if we should try to recover (half-open state)
         let now = now_secs();
-        let open_time = self.circuit_open_time.load(Ordering::SeqCst);
+        let open_time = self.circuit_open_time.load(Ordering::Relaxed);
 
         // Try to recover after REGISTRY_RECOVER_INTERVAL seconds
         if now - open_time >= REGISTRY_RECOVER_INTERVAL {
@@ -80,23 +80,23 @@ impl NodeCircuitBreaker {
 
     /// Record a successful request
     pub fn record_success(&self) {
-        self.available.store(true, Ordering::SeqCst);
-        self.fail_count.store(0, Ordering::SeqCst);
-        self.last_success_time.store(now_secs(), Ordering::SeqCst);
+        self.available.store(true, Ordering::Release);
+        self.fail_count.store(0, Ordering::Relaxed);
+        self.last_success_time.store(now_secs(), Ordering::Relaxed);
         debug!("Node {} marked as available after success", self.address);
     }
 
     /// Record a failed request (timeout or error)
     /// Returns true if the circuit was just opened (node became unavailable)
     pub fn record_failure(&self) -> bool {
-        let count = self.fail_count.fetch_add(1, Ordering::SeqCst) + 1;
-        self.last_fail_time.store(now_secs(), Ordering::SeqCst);
+        let count = self.fail_count.fetch_add(1, Ordering::Relaxed) + 1;
+        self.last_fail_time.store(now_secs(), Ordering::Relaxed);
 
         // Open circuit after REGISTRY_FAIL_THRESHOLD consecutive failures
         if count >= REGISTRY_FAIL_THRESHOLD {
-            let was_available = self.available.swap(false, Ordering::SeqCst);
+            let was_available = self.available.swap(false, Ordering::AcqRel);
             if was_available {
-                self.circuit_open_time.store(now_secs(), Ordering::SeqCst);
+                self.circuit_open_time.store(now_secs(), Ordering::Relaxed);
                 warn!("Node {} circuit opened after {} consecutive failures", self.address, count);
                 return true;
             }
@@ -112,9 +112,9 @@ impl NodeCircuitBreaker {
 
     /// Reset the circuit breaker state
     pub fn reset(&self) {
-        self.available.store(true, Ordering::SeqCst);
-        self.fail_count.store(0, Ordering::SeqCst);
-        self.circuit_open_time.store(0, Ordering::SeqCst);
+        self.available.store(true, Ordering::Release);
+        self.fail_count.store(0, Ordering::Relaxed);
+        self.circuit_open_time.store(0, Ordering::Relaxed);
     }
 }
 
@@ -187,7 +187,7 @@ fn now_secs() -> i64 {
 
 /// Registry circuit breaker constants
 /// Number of consecutive failures before opening circuit
-const REGISTRY_FAIL_THRESHOLD: i32 = 1;  // Open immediately on first failure
+const REGISTRY_FAIL_THRESHOLD: i32 = 1; // Open immediately on first failure
 /// Interval to try recovery (seconds)
 const REGISTRY_RECOVER_INTERVAL: i64 = 30;
 
@@ -222,12 +222,10 @@ impl DirectRegistrar {
 #[async_trait]
 impl Registrar for DirectRegistrar {
     async fn register(&self, _servant: &ServantInstance) -> Result<()> {
-        // Direct mode doesn't support registration
         Ok(())
     }
 
     async fn deregister(&self, _servant: &ServantInstance) -> Result<()> {
-        // Direct mode doesn't support deregistration
         Ok(())
     }
 
@@ -242,14 +240,14 @@ impl Registrar for DirectRegistrar {
 
 /// Tars registry client (communicates with tars.tarsregistry.QueryObj)
 ///
-/// Supports multiple registry nodes with circuit breaker for each node.
-/// When a node fails (timeout or error), it will be marked as unavailable
-/// and requests will be routed to other available nodes.
+/// Supports multiple registry nodes with circuit breaker for each node and pooled async connections.
 pub struct TarsRegistry {
     /// Locator string (e.g., "tars.tarsregistry.QueryObj@tcp -h 127.0.0.1 -p 17890")
     locator: String,
     /// All registry node addresses parsed from locator
     nodes: Vec<String>,
+    /// Reusable async clients per registry node (P6)
+    clients: Mutex<HashMap<String, Arc<AsyncSimpleTarsClient>>>,
     /// Circuit breaker for managing node availability
     circuit_breaker: RegistryCircuitBreaker,
     /// Current node index for round-robin selection
@@ -266,6 +264,7 @@ impl TarsRegistry {
         Self {
             locator: locator.to_string(),
             nodes,
+            clients: Mutex::new(HashMap::new()),
             circuit_breaker: RegistryCircuitBreaker::new(),
             current_index: std::sync::atomic::AtomicUsize::new(0),
             timeout: 5000,
@@ -296,102 +295,10 @@ impl TarsRegistry {
         self.circuit_breaker.available_count(&self.nodes)
     }
 
-    /// Parse all nodes from locator string
-    /// Supports formats:
-    /// - Single node: "ServiceName@tcp -h host -p port"
-    /// - Multiple nodes: "ServiceName@tcp -h host1 -p port1:tcp -h host2 -p port2"
+    /// Parse all nodes from locator string using IPv6-safe endpoint parser
     fn parse_all_nodes(locator: &str) -> Vec<String> {
-        let mut nodes = Vec::new();
-
-        // Split by '@' to get service name and endpoints
-        let parts: Vec<&str> = locator.split('@').collect();
-        if parts.len() < 2 {
-            return nodes;
-        }
-
-        // The rest after '@' contains endpoint definitions
-        let endpoints_str = parts[1..].join("@");
-
-        // Split by protocol indicators (:tcp, :udp, :ssl) to get individual endpoints
-        // Format: "tcp -h host1 -p port1:tcp -h host2 -p port2"
-        let endpoint_parts: Vec<&str> = endpoints_str
-            .split(":tcp")
-            .flat_map(|s| s.split(":udp"))
-            .flat_map(|s| s.split(":ssl"))
-            .collect();
-
-        for part in endpoint_parts {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-
-            // Parse host and port from this endpoint part
-            // Format: "tcp -h host -p port" or "-h host -p port" or just host/port tokens
-            let tokens: Vec<&str> = part.split_whitespace().collect();
-            let mut host = String::new();
-            let mut port = String::new();
-
-            let mut i = 0;
-            while i < tokens.len() {
-                match tokens[i] {
-                    "-h" if i + 1 < tokens.len() => {
-                        host = tokens[i + 1].to_string();
-                        i += 2;
-                    }
-                    "-p" if i + 1 < tokens.len() => {
-                        // Port might have trailing colon from split
-                        let port_str = tokens[i + 1].trim_end_matches(':');
-                        port = port_str.to_string();
-                        i += 2;
-                    }
-                    _ => i += 1,
-                }
-            }
-
-            if !host.is_empty() && !port.is_empty() {
-                nodes.push(format!("{}:{}", host, port));
-            }
-        }
-
-        // If no nodes found, try simple parsing
-        if nodes.is_empty() {
-            if let Some(addr) = Self::parse_single_locator(locator) {
-                nodes.push(addr);
-            }
-        }
-
-        nodes
-    }
-
-    /// Parse a single locator string to get one endpoint
-    fn parse_single_locator(locator: &str) -> Option<String> {
-        let parts: Vec<&str> = locator.split('@').collect();
-        if parts.len() < 2 {
-            return None;
-        }
-
-        let endpoint_str = parts[1];
-        let mut host = "127.0.0.1";
-        let mut port = "17890";
-
-        let tokens: Vec<&str> = endpoint_str.split_whitespace().collect();
-        let mut i = 0;
-        while i < tokens.len() {
-            match tokens[i] {
-                "-h" if i + 1 < tokens.len() => {
-                    host = tokens[i + 1];
-                    i += 2;
-                }
-                "-p" if i + 1 < tokens.len() => {
-                    port = tokens[i + 1];
-                    i += 2;
-                }
-                _ => i += 1,
-            }
-        }
-
-        Some(format!("{}:{}", host, port))
+        let (_name, endpoints) = tars_protocol::endpoint::parse_obj_name(locator);
+        endpoints.into_iter().map(|ep| ep.address()).collect()
     }
 
     /// Select an available node using round-robin with circuit breaker
@@ -400,37 +307,24 @@ impl TarsRegistry {
 
         if available.is_empty() {
             warn!("No available registry nodes! All {} nodes are in circuit-open state", self.nodes.len());
-            // If all nodes are unavailable, try to use any node (for recovery attempt)
             if !self.nodes.is_empty() {
-                let idx = self.current_index.fetch_add(1, Ordering::SeqCst) % self.nodes.len();
+                let idx = self.current_index.fetch_add(1, Ordering::Relaxed) % self.nodes.len();
                 return Some(self.nodes[idx].clone());
             }
             return None;
         }
 
-        // Round-robin selection among available nodes
-        let idx = self.current_index.fetch_add(1, Ordering::SeqCst) % available.len();
+        let idx = self.current_index.fetch_add(1, Ordering::Relaxed) % available.len();
         Some(available[idx].clone())
     }
 
-    /// Connect to a specific node
-    async fn connect_to_node(&self, addr: &str) -> Result<AsyncSimpleTarsClient> {
-        let timeout_duration = std::time::Duration::from_millis(self.timeout as u64);
-
-        match tokio::time::timeout(timeout_duration, AsyncSimpleTarsClient::connect(addr)).await {
-            Ok(Ok(client)) => {
-                debug!("Connected to registry node: {}", addr);
-                Ok(client)
-            }
-            Ok(Err(e)) => {
-                error!("Failed to connect to registry node {}: {}", addr, e);
-                Err(e)
-            }
-            Err(_) => {
-                error!("Connection timeout to registry node: {}", addr);
-                Err(TarsError::Timeout(self.timeout as u64))
-            }
-        }
+    /// Get or create a pooled async client for the given registry node (P6)
+    fn get_or_create_client(&self, addr: &str) -> Arc<AsyncSimpleTarsClient> {
+        let mut clients = self.clients.lock();
+        clients
+            .entry(addr.to_string())
+            .or_insert_with(|| Arc::new(AsyncSimpleTarsClient::new_lazy(addr)))
+            .clone()
     }
 
     /// Convert EndpointF to Endpoint
@@ -443,8 +337,12 @@ impl TarsRegistry {
             Endpoint::udp(&epf.host, epf.port as u16)
         };
 
-        ep.timeout = epf.timeout as u64;
-        ep.weight = epf.weight as u32;
+        ep.timeout = epf.timeout.max(0) as u64;
+        ep.grid = epf.grid;
+        ep.qos = epf.qos;
+        ep.weight = epf.weight.max(0) as u32;
+        ep.weight_type = epf.weight_type as i16;
+        ep.auth_type = epf.auth_type;
         ep.set_id = epf.set_id.clone();
         ep
     }
@@ -453,7 +351,6 @@ impl TarsRegistry {
     async fn query_on_node(&self, addr: &str, id: &str, func: &str, set: Option<&str>) -> Result<(Vec<Endpoint>, Vec<Endpoint>)> {
         let breaker = self.circuit_breaker.get_breaker(addr);
 
-        // Try to connect and query
         let result = self.do_query_internal(addr, id, func, set).await;
 
         match &result {
@@ -469,16 +366,16 @@ impl TarsRegistry {
         result
     }
 
-    /// Internal query implementation on a specific node
+    /// Internal query implementation on a specific node (reuses pooled async connection)
     async fn do_query_internal(&self, addr: &str, id: &str, func: &str, set: Option<&str>) -> Result<(Vec<Endpoint>, Vec<Endpoint>)> {
-        let client = self.connect_to_node(addr).await?;
+        let client = self.get_or_create_client(addr);
 
         // Build request body
         let mut body_buf = Buffer::new();
-        body_buf.write_string(id, 1)?;  // id at tag 1
+        body_buf.write_string(id, 1)?; // id at tag 1
 
         if let Some(set_id) = set {
-            body_buf.write_string(set_id, 2)?;  // setId at tag 2
+            body_buf.write_string(set_id, 2)?; // setId at tag 2
         }
 
         // Build request packet
@@ -489,11 +386,11 @@ impl TarsRegistry {
         req.i_timeout = self.timeout;
 
         // Invoke with timeout
-        let timeout_duration = std::time::Duration::from_millis(self.timeout as u64);
+        let timeout_duration = std::time::Duration::from_millis(self.timeout.max(1) as u64);
         let rsp = match tokio::time::timeout(timeout_duration, client.invoke(&req)).await {
             Ok(Ok(rsp)) => rsp,
             Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(TarsError::Timeout(self.timeout as u64)),
+            Err(_) => return Err(TarsError::Timeout(self.timeout.max(1) as u64)),
         };
 
         if rsp.i_ret != 0 {
@@ -518,8 +415,13 @@ impl TarsRegistry {
         let active: Vec<Endpoint> = active_epf.iter().map(Self::convert_endpoint).collect();
         let inactive: Vec<Endpoint> = inactive_epf.iter().map(Self::convert_endpoint).collect();
 
-        debug!("Query {} on node {} returned {} active, {} inactive endpoints",
-               id, addr, active.len(), inactive.len());
+        debug!(
+            "Query {} on node {} returned {} active, {} inactive endpoints",
+            id,
+            addr,
+            active.len(),
+            inactive.len()
+        );
 
         Ok((active, inactive))
     }

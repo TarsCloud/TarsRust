@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tars_core::{Context, Result};
 use tars_protocol::{RequestPacket, ResponsePacket};
@@ -16,7 +16,11 @@ pub struct Message {
     pub req: RequestPacket,
     /// Response packet
     pub resp: Option<ResponsePacket>,
-    /// Begin time (unix ms)
+    /// Begin instant (monotonic)
+    begin_instant: Instant,
+    /// End instant (monotonic)
+    end_instant: Option<Instant>,
+    /// Begin time (unix ms, populated lazily or on demand)
     pub begin_time: i64,
     /// End time (unix ms)
     pub end_time: i64,
@@ -41,7 +45,9 @@ impl Message {
         Self {
             req: RequestPacket::new(),
             resp: None,
-            begin_time: chrono::Utc::now().timestamp_millis(),
+            begin_instant: Instant::now(),
+            end_instant: None,
+            begin_time: 0,
             end_time: 0,
             status: 0,
             hash_code: 0,
@@ -58,14 +64,15 @@ impl Message {
     }
 
     pub fn finish(&mut self) {
-        self.end_time = chrono::Utc::now().timestamp_millis();
+        let now = Instant::now();
+        self.end_instant = Some(now);
+        self.end_time = self.elapsed_ms();
     }
 
     pub fn elapsed_ms(&self) -> i64 {
-        if self.end_time > 0 {
-            self.end_time - self.begin_time
-        } else {
-            chrono::Utc::now().timestamp_millis() - self.begin_time
+        match self.end_instant {
+            Some(end) => end.saturating_duration_since(self.begin_instant).as_millis() as i64,
+            None => self.begin_instant.elapsed().as_millis() as i64,
         }
     }
 }
@@ -155,6 +162,22 @@ impl Filters {
         Self::default()
     }
 
+    /// Check whether any client filter or middleware is registered
+    pub fn has_client_filters(&self) -> bool {
+        self.client_filter.is_some()
+            || !self.pre_client_filters.is_empty()
+            || !self.post_client_filters.is_empty()
+            || !self.client_middlewares.is_empty()
+    }
+
+    /// Check whether any server filter or middleware is registered
+    pub fn has_server_filters(&self) -> bool {
+        self.server_filter.is_some()
+            || !self.pre_server_filters.is_empty()
+            || !self.post_server_filters.is_empty()
+            || !self.server_middlewares.is_empty()
+    }
+
     /// Register client filter (legacy)
     pub fn register_client_filter(&mut self, filter: ClientFilter) {
         self.client_filter = Some(filter);
@@ -195,35 +218,124 @@ impl Filters {
         self.server_middlewares.push(middleware);
     }
 
-    /// Build middleware chain for client
+    /// Build middleware chain for client (composes pre -> middlewares -> legacy -> invoke -> post)
     pub fn build_client_filter(&self, invoke: InvokeFn) -> ClientFilter {
-        // Create base filter that calls invoke
-        let base: ClientFilter = Arc::new(move |ctx, msg, _invoke, timeout| {
+        let mut current: ClientFilter = Arc::new(move |ctx, msg, _invoke, timeout| {
             let invoke = Arc::clone(&invoke);
             Box::pin(async move { invoke(ctx, msg, timeout).await })
         });
 
+        // Wrap post-invoke filters (run after inner invoke returns)
+        for post in self.post_client_filters.iter().rev() {
+            let post = Arc::clone(post);
+            let next = Arc::clone(&current);
+            current = Arc::new(move |ctx, msg, invoke_fn, timeout| {
+                let post = Arc::clone(&post);
+                let next = Arc::clone(&next);
+                Box::pin(async move {
+                    let msg = next(ctx.clone(), msg, Arc::clone(&invoke_fn), timeout).await?;
+                    let passthrough: InvokeFn = Arc::new(|_c, m, _t| Box::pin(async move { Ok(m) }));
+                    post(ctx, msg, passthrough, timeout).await
+                })
+            });
+        }
+
+        // Wrap legacy client filter if present
+        if let Some(ref legacy) = self.client_filter {
+            let legacy = Arc::clone(legacy);
+            let next = Arc::clone(&current);
+            current = Arc::new(move |ctx, msg, invoke_fn, timeout| {
+                let legacy = Arc::clone(&legacy);
+                let next = Arc::clone(&next);
+                let next_invoke: InvokeFn = Arc::new(move |c, m, t| {
+                    let next = Arc::clone(&next);
+                    let invoke_fn = Arc::clone(&invoke_fn);
+                    Box::pin(async move { next(c, m, invoke_fn, t).await })
+                });
+                Box::pin(async move { legacy(ctx, msg, next_invoke, timeout).await })
+            });
+        }
+
         // Apply middlewares from last to first
-        let mut current = base;
         for middleware in self.client_middlewares.iter().rev() {
             current = middleware(current);
+        }
+
+        // Wrap pre-invoke filters (run before middlewares/invoke)
+        for pre in self.pre_client_filters.iter().rev() {
+            let pre = Arc::clone(pre);
+            let next = Arc::clone(&current);
+            current = Arc::new(move |ctx, msg, invoke_fn, timeout| {
+                let pre = Arc::clone(&pre);
+                let next = Arc::clone(&next);
+                let next_invoke: InvokeFn = Arc::new(move |c, m, t| {
+                    let next = Arc::clone(&next);
+                    let invoke_fn = Arc::clone(&invoke_fn);
+                    Box::pin(async move { next(c, m, invoke_fn, t).await })
+                });
+                Box::pin(async move { pre(ctx, msg, next_invoke, timeout).await })
+            });
         }
 
         current
     }
 
-    /// Build middleware chain for server
+    /// Build middleware chain for server (composes pre -> middlewares -> legacy -> dispatch -> post)
     pub fn build_server_filter(&self, dispatch: DispatchFn) -> ServerFilter {
-        // Create base filter that calls dispatch
-        let base: ServerFilter = Arc::new(move |ctx, _dispatch, imp, req, with_ctx| {
+        let mut current: ServerFilter = Arc::new(move |ctx, _dispatch, imp, req, with_ctx| {
             let dispatch = Arc::clone(&dispatch);
             Box::pin(async move { dispatch(ctx, imp, req, with_ctx).await })
         });
 
-        // Apply middlewares from last to first
-        let mut current = base;
+        for post in self.post_server_filters.iter().rev() {
+            let post = Arc::clone(post);
+            let next = Arc::clone(&current);
+            current = Arc::new(move |ctx, disp, imp, req, with_ctx| {
+                let post = Arc::clone(&post);
+                let next = Arc::clone(&next);
+                Box::pin(async move {
+                    let resp = next(ctx.clone(), disp, Arc::clone(&imp), req.clone(), with_ctx).await?;
+                    let passthrough: DispatchFn = Arc::new(move |_c, _i, _r, _w| {
+                        let resp = resp.clone();
+                        Box::pin(async move { Ok(resp) })
+                    });
+                    post(ctx, passthrough, imp, req, with_ctx).await
+                })
+            });
+        }
+
+        if let Some(ref legacy) = self.server_filter {
+            let legacy = Arc::clone(legacy);
+            let next = Arc::clone(&current);
+            current = Arc::new(move |ctx, disp, imp, req, with_ctx| {
+                let legacy = Arc::clone(&legacy);
+                let next = Arc::clone(&next);
+                let next_disp: DispatchFn = Arc::new(move |c, i, r, w| {
+                    let next = Arc::clone(&next);
+                    let disp = Arc::clone(&disp);
+                    Box::pin(async move { next(c, disp, i, r, w).await })
+                });
+                Box::pin(async move { legacy(ctx, next_disp, imp, req, with_ctx).await })
+            });
+        }
+
         for middleware in self.server_middlewares.iter().rev() {
             current = middleware(current);
+        }
+
+        for pre in self.pre_server_filters.iter().rev() {
+            let pre = Arc::clone(pre);
+            let next = Arc::clone(&current);
+            current = Arc::new(move |ctx, disp, imp, req, with_ctx| {
+                let pre = Arc::clone(&pre);
+                let next = Arc::clone(&next);
+                let next_disp: DispatchFn = Arc::new(move |c, i, r, w| {
+                    let next = Arc::clone(&next);
+                    let disp = Arc::clone(&disp);
+                    Box::pin(async move { next(c, disp, i, r, w).await })
+                });
+                Box::pin(async move { pre(ctx, next_disp, imp, req, with_ctx).await })
+            });
         }
 
         current
@@ -269,11 +381,11 @@ mod tests {
     #[test]
     fn test_message() {
         let mut msg = Message::new();
-        assert!(msg.begin_time > 0);
         assert_eq!(msg.end_time, 0);
 
         msg.finish();
-        assert!(msg.end_time >= msg.begin_time);
+        assert!(msg.elapsed_ms() >= 0);
+        assert_eq!(msg.end_time, msg.elapsed_ms());
     }
 
     #[test]

@@ -73,7 +73,7 @@ pub mod test_app {
                     __ret.encode(&mut __out, 0)?;
                     Ok(__out.to_bytes())
                 }
-                __other => Err(TarsError::Protocol(format!("unknown method: {}", __other))),
+                __other => Err(TarsError::ServerError { code: consts::TARS_SERVER_NO_FUNC_ERR, message: format!("unknown method: {}", __other) }),
             }
         }
     }
@@ -92,8 +92,27 @@ pub mod test_app {
                         .encode().unwrap_or_default();
                 }
             };
+            // Populate Context from incoming RequestPacket (context, dyeing, trace, packet type, timeout)
+            ctx.set_packet_type(__req.c_packet_type);
+            if __req.i_timeout > 0 {
+                ctx.set_timeout(std::time::Duration::from_millis(__req.i_timeout as u64));
+            }
+            for (__k, __v) in &__req.context {
+                ctx.set(__k.clone(), __v.clone());
+            }
+            if let Some(__dye) = __req.status.get(consts::STATUS_DYED_KEY) {
+                ctx.set_dyeing_key(__dye.clone());
+            }
+            if let Some(__trace) = __req.status.get(consts::STATUS_TRACE_KEY) {
+                ctx.set_trace_key(__trace.clone());
+            }
             let __request_id = __req.i_request_id;
-            match self.__dispatch(ctx, &__req).await {
+            let __oneway = __req.is_oneway();
+            let __res = self.__dispatch(ctx, &__req).await;
+            if __oneway {
+                return Vec::new();
+            }
+            match __res {
                 Ok(__buf) => ResponsePacket::success(__request_id, __buf).encode().unwrap_or_default(),
                 Err(TarsError::ServerError { code, message }) => ResponsePacket::error(__request_id, code, &message).encode().unwrap_or_default(),
                 Err(e) => ResponsePacket::error(__request_id, consts::TARS_SERVER_UNKNOWN_ERR, &e.to_string()).encode().unwrap_or_default(),

@@ -4,11 +4,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use parking_lot::RwLock;
 use tars_core::{Result, TarsError};
 use tars_protocol::Endpoint;
-use super::{Selector, Message};
+use super::weight::build_static_weight_list;
+use super::{Message, Selector};
 
-/// Round Robin selector - cycles through endpoints in order
+struct RoundRobinState {
+    nodes: Vec<Endpoint>,
+    weight_list: Option<Vec<usize>>,
+}
+
+/// Round Robin selector - cycles through endpoints in order (or weighted order when static weights are configured)
 pub struct RoundRobin {
-    nodes: RwLock<Vec<Endpoint>>,
+    state: RwLock<RoundRobinState>,
     index: AtomicUsize,
 }
 
@@ -22,15 +28,19 @@ impl RoundRobin {
     /// Create a new Round Robin selector
     pub fn new() -> Self {
         Self {
-            nodes: RwLock::new(Vec::new()),
+            state: RwLock::new(RoundRobinState {
+                nodes: Vec::new(),
+                weight_list: None,
+            }),
             index: AtomicUsize::new(0),
         }
     }
 
     /// Create with initial endpoints
     pub fn with_nodes(nodes: Vec<Endpoint>) -> Self {
+        let weight_list = build_static_weight_list(&nodes);
         Self {
-            nodes: RwLock::new(nodes),
+            state: RwLock::new(RoundRobinState { nodes, weight_list }),
             index: AtomicUsize::new(0),
         }
     }
@@ -38,40 +48,49 @@ impl RoundRobin {
 
 impl Selector for RoundRobin {
     fn select(&self, _msg: &dyn Message) -> Result<Endpoint> {
-        let nodes = self.nodes.read();
-        if nodes.is_empty() {
+        let state = self.state.read();
+        if state.nodes.is_empty() {
             return Err(TarsError::NoEndpoint);
         }
 
-        let idx = self.index.fetch_add(1, Ordering::SeqCst) % nodes.len();
-        Ok(nodes[idx].clone())
+        let step = self.index.fetch_add(1, Ordering::Relaxed);
+        let idx = if let Some(ref wlist) = state.weight_list {
+            wlist[step % wlist.len()]
+        } else {
+            step % state.nodes.len()
+        };
+        Ok(state.nodes[idx].clone())
     }
 
     fn refresh(&self, nodes: Vec<Endpoint>) {
-        let mut current = self.nodes.write();
-        *current = nodes;
+        let weight_list = build_static_weight_list(&nodes);
+        let mut state = self.state.write();
+        state.nodes = nodes;
+        state.weight_list = weight_list;
     }
 
     fn add(&self, node: Endpoint) -> Result<()> {
-        let mut nodes = self.nodes.write();
-        if !nodes.contains(&node) {
-            nodes.push(node);
+        let mut state = self.state.write();
+        if !state.nodes.contains(&node) {
+            state.nodes.push(node);
+            state.weight_list = build_static_weight_list(&state.nodes);
         }
         Ok(())
     }
 
     fn remove(&self, node: &Endpoint) -> Result<()> {
-        let mut nodes = self.nodes.write();
-        nodes.retain(|n| n != node);
+        let mut state = self.state.write();
+        state.nodes.retain(|n| n != node);
+        state.weight_list = build_static_weight_list(&state.nodes);
         Ok(())
     }
 
     fn all(&self) -> Vec<Endpoint> {
-        self.nodes.read().clone()
+        self.state.read().nodes.clone()
     }
 
     fn len(&self) -> usize {
-        self.nodes.read().len()
+        self.state.read().nodes.len()
     }
 }
 

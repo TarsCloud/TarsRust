@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Tars TCP/UDP/TLS transports and filter middleware"
 
+[features]
+default = []
+insecure-tls = []
+
 [dependencies]
 tars-core.workspace = true
 tars-protocol.workspace = true
@@ -18,8 +22,5 @@ rustls-pemfile.workspace = true
 webpki-roots.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true
-dashmap.workspace = true
-once_cell.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
-chrono.workspace = true

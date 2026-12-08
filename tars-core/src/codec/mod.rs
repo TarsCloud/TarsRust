@@ -5,8 +5,8 @@
 //! ## TLV Format
 //!
 //! The Tars protocol uses a compact binary format:
-//! - High 4 bits: type (data type)
-//! - Low 4 bits: tag (field identifier)
+//! - High 4 bits: tag (field identifier)
+//! - Low 4 bits: type (data type)
 //! - If tag >= 15, an additional byte is used for the actual tag value
 //!
 //! ## Supported Types
@@ -33,7 +33,7 @@ mod reader;
 mod types;
 
 pub use buffer::Buffer;
-pub use reader::Reader;
+pub use reader::{Reader, MAX_SKIP_DEPTH};
 pub use types::*;
 
 /// Trait for types that can be serialized to Tars format
@@ -79,19 +79,25 @@ impl TarsEncode for i64 {
 
 impl TarsEncode for u8 {
     fn encode(&self, buf: &mut Buffer, tag: u8) -> crate::Result<()> {
-        buf.write_int8(*self as i8, tag)
+        buf.write_uint8(*self, tag)
     }
 }
 
 impl TarsEncode for u16 {
     fn encode(&self, buf: &mut Buffer, tag: u8) -> crate::Result<()> {
-        buf.write_int16(*self as i16, tag)
+        buf.write_uint16(*self, tag)
     }
 }
 
 impl TarsEncode for u32 {
     fn encode(&self, buf: &mut Buffer, tag: u8) -> crate::Result<()> {
-        buf.write_int32(*self as i32, tag)
+        buf.write_uint32(*self, tag)
+    }
+}
+
+impl TarsEncode for u64 {
+    fn encode(&self, buf: &mut Buffer, tag: u8) -> crate::Result<()> {
+        buf.write_int64(*self as i64, tag)
     }
 }
 
@@ -203,19 +209,25 @@ impl TarsDecode for i64 {
 
 impl TarsDecode for u8 {
     fn decode(reader: &mut Reader, tag: u8, require: bool) -> crate::Result<Self> {
-        Ok(reader.read_int8(tag, require)? as u8)
+        reader.read_uint8(tag, require)
     }
 }
 
 impl TarsDecode for u16 {
     fn decode(reader: &mut Reader, tag: u8, require: bool) -> crate::Result<Self> {
-        Ok(reader.read_int16(tag, require)? as u16)
+        reader.read_uint16(tag, require)
     }
 }
 
 impl TarsDecode for u32 {
     fn decode(reader: &mut Reader, tag: u8, require: bool) -> crate::Result<Self> {
-        Ok(reader.read_int32(tag, require)? as u32)
+        reader.read_uint32(tag, require)
+    }
+}
+
+impl TarsDecode for u64 {
+    fn decode(reader: &mut Reader, tag: u8, require: bool) -> crate::Result<Self> {
+        Ok(reader.read_int64(tag, require)? as u64)
     }
 }
 

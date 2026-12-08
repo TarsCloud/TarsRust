@@ -77,7 +77,7 @@ impl RemoteTimeWriter {
 
     /// Write a log message (non-blocking)
     pub fn write(&self, msg: &str) {
-        if let Err(_) = self.sender.try_send(msg.to_string()) {
+        if self.sender.try_send(msg.to_string()).is_err() {
             // Channel is full, log dropped
             eprintln!("Remote log channel is full, dropping log");
         }
@@ -100,7 +100,7 @@ pub struct RemoteLogHandle {
 }
 
 impl RemoteLogHandle {
-    /// Run the background log sender
+    /// Run the background log sender (auto-connects and reconnects lazily on each flush)
     pub async fn run(
         mut self,
         log_info: LogInfo,
@@ -110,20 +110,13 @@ impl RemoteLogHandle {
     ) {
         let flush_interval = Duration::from_millis(flush_interval_ms);
         let mut buffer: Vec<String> = Vec::with_capacity(max_batch_size);
-        let mut client: Option<Arc<AsyncSimpleTarsClient>> = None;
 
-        // Try to connect to log server
-        if !server_addr.is_empty() {
-            match AsyncSimpleTarsClient::connect(&server_addr).await {
-                Ok(c) => {
-                    info!("Connected to remote log server: {}", server_addr);
-                    client = Some(Arc::new(c));
-                }
-                Err(e) => {
-                    error!("Failed to connect to remote log server: {}", e);
-                }
-            }
-        }
+        let client: Option<Arc<AsyncSimpleTarsClient>> = if !server_addr.is_empty() {
+            info!("Configured remote log server: {}", server_addr);
+            Some(Arc::new(AsyncSimpleTarsClient::new_lazy(&server_addr)))
+        } else {
+            None
+        };
 
         let mut interval = tokio::time::interval(flush_interval);
 
@@ -135,7 +128,7 @@ impl RemoteLogHandle {
                         Some(log) => {
                             buffer.push(log);
                             if buffer.len() >= max_batch_size {
-                                if let Some(ref mut c) = client {
+                                if let Some(ref c) = client {
                                     Self::flush_logs(c, &log_info, &mut buffer).await;
                                 } else {
                                     buffer.clear();
@@ -145,7 +138,7 @@ impl RemoteLogHandle {
                         None => {
                             // Channel closed, flush remaining and exit
                             if !buffer.is_empty() {
-                                if let Some(ref mut c) = client {
+                                if let Some(ref c) = client {
                                     Self::flush_logs(c, &log_info, &mut buffer).await;
                                 }
                             }
@@ -156,7 +149,7 @@ impl RemoteLogHandle {
                 // Periodic flush
                 _ = interval.tick() => {
                     if !buffer.is_empty() {
-                        if let Some(ref mut c) = client {
+                        if let Some(ref c) = client {
                             Self::flush_logs(c, &log_info, &mut buffer).await;
                         } else {
                             buffer.clear();

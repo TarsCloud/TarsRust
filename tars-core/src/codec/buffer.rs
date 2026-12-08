@@ -31,6 +31,24 @@ impl Buffer {
         }
     }
 
+    /// Create a new buffer with a reserved 4-byte length prefix header
+    ///
+    /// Use [`finish_with_length`](Self::finish_with_length) after writing payload bytes
+    /// to backfill the total big-endian packet length in-place without extra copying.
+    pub fn with_length_prefix(capacity: usize) -> Self {
+        let mut buf = BytesMut::with_capacity(capacity.saturating_add(4));
+        buf.put_u32(0);
+        Self { buf }
+    }
+
+    /// Backfill the 4-byte length header reserved by [`with_length_prefix`](Self::with_length_prefix)
+    /// and return the finished packet bytes.
+    pub fn finish_with_length(mut self) -> Vec<u8> {
+        let total_len = self.buf.len() as u32;
+        self.buf[..4].copy_from_slice(&total_len.to_be_bytes());
+        self.buf.to_vec()
+    }
+
     /// Reserve additional capacity
     pub fn reserve(&mut self, additional: usize) {
         self.buf.reserve(additional);

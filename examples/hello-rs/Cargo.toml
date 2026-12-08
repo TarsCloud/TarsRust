@@ -14,6 +14,9 @@ tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+tars-registry.workspace = true
+
 [[bin]]
 name = "hello-server"
 path = "src/bin/hello_server.rs"

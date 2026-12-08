@@ -101,7 +101,7 @@ impl StatReporter {
             master_ip: self.local_ip.clone(),
             slave_ip: slave_ip.to_string(),
             slave_port,
-            return_value: -3,  // TARS_INVOKE_TIMEOUT
+            return_value: tars_core::consts::TARS_INVOKE_TIMEOUT,
             slave_set_name: String::new(),
             slave_set_area: String::new(),
             slave_set_id: String::new(),
@@ -173,7 +173,7 @@ pub struct StatReportHandle {
 }
 
 impl StatReportHandle {
-    /// Run the background statistics sender
+    /// Run the background statistics sender (auto-connects and reconnects lazily on each flush)
     pub async fn run(mut self) {
         let report_interval = Duration::from_millis(self.config.report_interval_ms);
 
@@ -181,20 +181,14 @@ impl StatReportHandle {
         let mut client_stats: HashMap<StatMicMsgHead, StatMicMsgBody> = HashMap::new();
         let mut server_stats: HashMap<StatMicMsgHead, StatMicMsgBody> = HashMap::new();
 
-        let mut client: Option<Arc<AsyncSimpleTarsClient>> = None;
-
-        // Try to connect to stat server
-        if !self.config.server_addr.is_empty() {
-            match AsyncSimpleTarsClient::connect(&self.config.server_addr).await {
-                Ok(c) => {
-                    info!("Connected to stat server: {}", self.config.server_addr);
-                    client = Some(Arc::new(c));
-                }
-                Err(e) => {
-                    error!("Failed to connect to stat server: {}", e);
-                }
-            }
-        }
+        // Lazy async client automatically connects and reconnects if the stat server was
+        // initially unreachable or later restarts.
+        let client: Option<Arc<AsyncSimpleTarsClient>> = if !self.config.server_addr.is_empty() {
+            info!("Configured stat server: {}", self.config.server_addr);
+            Some(Arc::new(AsyncSimpleTarsClient::new_lazy(&self.config.server_addr)))
+        } else {
+            None
+        };
 
         let mut interval = tokio::time::interval(report_interval);
 
@@ -204,14 +198,12 @@ impl StatReportHandle {
                 msg = self.receiver.recv() => {
                     match msg {
                         Some(info) => {
-                            // Determine if it's client or server stat
                             let stats = if info.head.slave_name == "stat_from_server" {
                                 &mut server_stats
                             } else {
                                 &mut client_stats
                             };
 
-                            // Aggregate
                             if let Some(existing) = stats.get_mut(&info.head) {
                                 existing.merge(&info.body);
                             } else {
@@ -219,7 +211,6 @@ impl StatReportHandle {
                             }
                         }
                         None => {
-                            // Channel closed, report remaining and exit
                             if let Some(ref c) = client {
                                 if !client_stats.is_empty() {
                                     Self::report_stats(c, &client_stats, true).await;
@@ -244,7 +235,6 @@ impl StatReportHandle {
                             server_stats.clear();
                         }
                     } else {
-                        // No client, just clear stats
                         client_stats.clear();
                         server_stats.clear();
                     }
@@ -290,13 +280,14 @@ impl StatReportHandle {
 }
 
 /// Global stat reporter instance
+#[derive(Default)]
 pub struct GlobalStatReporter {
     reporter: Option<Arc<StatReporter>>,
 }
 
 impl GlobalStatReporter {
     pub fn new() -> Self {
-        Self { reporter: None }
+        Self::default()
     }
 
     pub fn init(&mut self, reporter: Arc<StatReporter>) {

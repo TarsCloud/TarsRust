@@ -42,19 +42,19 @@ impl StatMicMsgHead {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut head = StatMicMsgHead::default();
-        head.master_name = reader.read_string(0, true)?;
-        head.slave_name = reader.read_string(1, true)?;
-        head.interface_name = reader.read_string(2, true)?;
-        head.master_ip = reader.read_string(3, true)?;
-        head.slave_ip = reader.read_string(4, true)?;
-        head.slave_port = reader.read_int32(5, true)?;
-        head.return_value = reader.read_int32(6, true)?;
-        head.slave_set_name = reader.read_string(7, false).unwrap_or_default();
-        head.slave_set_area = reader.read_string(8, false).unwrap_or_default();
-        head.slave_set_id = reader.read_string(9, false).unwrap_or_default();
-        head.tars_version = reader.read_string(10, false).unwrap_or_default();
-        Ok(head)
+        Ok(StatMicMsgHead {
+            master_name: reader.read_string(0, true)?,
+            slave_name: reader.read_string(1, true)?,
+            interface_name: reader.read_string(2, true)?,
+            master_ip: reader.read_string(3, true)?,
+            slave_ip: reader.read_string(4, true)?,
+            slave_port: reader.read_int32(5, true)?,
+            return_value: reader.read_int32(6, true)?,
+            slave_set_name: reader.read_string(7, false).unwrap_or_default(),
+            slave_set_area: reader.read_string(8, false).unwrap_or_default(),
+            slave_set_id: reader.read_string(9, false).unwrap_or_default(),
+            tars_version: reader.read_string(10, false).unwrap_or_default(),
+        })
     }
 }
 

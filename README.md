@@ -319,16 +319,19 @@ Important protocol constants:
 ```rust
 use tars::consts;
 
-// Protocol versions
+// Protocol versions (aligned with BaseF.tars)
 const TARS_VERSION: i16 = consts::TARS_VERSION;    // 1
-const TUP_VERSION: i16 = consts::TUP_VERSION;      // 2
-const JSON_VERSION: i16 = consts::JSON_VERSION;    // 3
+const TUP_VERSION: i16 = consts::TUP_VERSION;      // 3
+const XML_VERSION: i16 = consts::XML_VERSION;      // 4
+const JSON_VERSION: i16 = consts::JSON_VERSION;    // 5
 
-// Return codes
-const SUCCESS: i32 = consts::TARS_SERVER_SUCCESS;           // 0
-const DECODE_ERR: i32 = consts::TARS_SERVER_DECODE_ERR;     // -1
-const QUEUE_TIMEOUT: i32 = consts::TARS_SERVER_QUEUE_TIMEOUT; // -2
-const INVOKE_TIMEOUT: i32 = consts::TARS_INVOKE_TIMEOUT;    // -3
+// Return codes (aligned with BaseF.tars)
+const SUCCESS: i32 = consts::TARS_SERVER_SUCCESS;             // 0
+const DECODE_ERR: i32 = consts::TARS_SERVER_DECODE_ERR;       // -1
+const NO_FUNC_ERR: i32 = consts::TARS_SERVER_NO_FUNC_ERR;     // -3
+const QUEUE_TIMEOUT: i32 = consts::TARS_SERVER_QUEUE_TIMEOUT; // -6
+const INVOKE_TIMEOUT: i32 = consts::TARS_INVOKE_TIMEOUT;      // -7
+const OVERLOAD: i32 = consts::TARS_SERVER_OVERLOAD;           // -9
 
 // Default timeouts (ms)
 const ASYNC_TIMEOUT: u64 = consts::DEFAULT_ASYNC_TIMEOUT;   // 3000
