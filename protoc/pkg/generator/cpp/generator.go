@@ -9,7 +9,7 @@
  * https://opensource.org/licenses/BSD-3-Clause
  */
 
-// Package cpp generates C++ code from Tars IDL
+// Package cpp generates TarsCpp-compatible C++ headers from Tars IDL.
 package cpp
 
 import (
@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/TarsCloud/TarsCpp/tools/tarsc-go/pkg/ast"
@@ -24,18 +25,21 @@ import (
 
 const tarsVersion = "3.0.22"
 
-// Generator generates C++ code
+// Generator generates C++ code compatible with TarsCpp.
 type Generator struct {
 	baseDir string
+	enums   map[string]*ast.Enum
+	structs map[string]*ast.Struct
 }
 
-// NewGenerator creates a new C++ generator
+// NewGenerator creates a new C++ generator.
 func NewGenerator(baseDir string) *Generator {
 	return &Generator{baseDir: baseDir}
 }
 
-// Generate generates C++ code for the document
+// Generate generates C++ code for the document.
 func (g *Generator) Generate(doc *ast.Document, baseName string) error {
+	g.indexDocument(doc)
 	for _, ns := range doc.Namespaces {
 		if err := g.generateNamespace(doc, ns, baseName); err != nil {
 			return err
@@ -44,8 +48,69 @@ func (g *Generator) Generate(doc *ast.Document, baseName string) error {
 	return nil
 }
 
+func (g *Generator) indexDocument(doc *ast.Document) {
+	g.enums = make(map[string]*ast.Enum)
+	g.structs = make(map[string]*ast.Struct)
+	for _, ns := range doc.Namespaces {
+		for _, e := range ns.Enums {
+			g.enums[ns.Name+"::"+e.Name] = e
+			if _, ok := g.enums[e.Name]; !ok {
+				g.enums[e.Name] = e
+			}
+		}
+		for _, s := range ns.Structs {
+			g.structs[ns.Name+"::"+s.Name] = s
+			if _, ok := g.structs[s.Name]; !ok {
+				g.structs[s.Name] = s
+			}
+		}
+	}
+}
+
+func (g *Generator) isEnum(t ast.Type, currentNs string) (*ast.Enum, bool) {
+	ct, ok := t.(*ast.CustomType)
+	if !ok {
+		return nil, false
+	}
+	if e, exists := g.enums[ct.Name]; exists {
+		return e, true
+	}
+	if currentNs != "" {
+		if e, exists := g.enums[currentNs+"::"+ct.TypeName_]; exists {
+			return e, true
+		}
+	}
+	if e, exists := g.enums[ct.TypeName_]; exists {
+		return e, true
+	}
+	return nil, false
+}
+
+func (g *Generator) isStruct(t ast.Type, currentNs string) bool {
+	ct, ok := t.(*ast.CustomType)
+	if !ok {
+		return false
+	}
+	if _, isE := g.isEnum(ct, currentNs); isE {
+		return false
+	}
+	return true
+}
+
+func (g *Generator) isSimpleCppType(t ast.Type, currentNs string) bool {
+	if bt, ok := t.(*ast.BuiltinType); ok {
+		return bt.Kind != ast.KindString && bt.Kind != ast.KindVoid
+	}
+	if _, isE := g.isEnum(t, currentNs); isE {
+		return true
+	}
+	return false
+}
+
 func (g *Generator) generateNamespace(doc *ast.Document, ns *ast.Namespace, baseName string) error {
 	var sb strings.Builder
+
+	hasInterfaces := len(ns.Interfaces) > 0
 
 	// File header comment
 	sb.WriteString("// **********************************************************************\n")
@@ -58,12 +123,16 @@ func (g *Generator) generateNamespace(doc *ast.Document, ns *ast.Namespace, base
 	sb.WriteString(fmt.Sprintf("#ifndef %s\n", guardName))
 	sb.WriteString(fmt.Sprintf("#define %s\n\n", guardName))
 
-	// Includes in the same order as C++ version
+	// Includes
 	sb.WriteString("#include <map>\n")
 	sb.WriteString("#include <string>\n")
 	sb.WriteString("#include <vector>\n")
 	sb.WriteString("#include \"tup/Tars.h\"\n")
 	sb.WriteString("#include \"tup/TarsJson.h\"\n")
+	if hasInterfaces {
+		sb.WriteString("#include \"servant/ServantProxy.h\"\n")
+		sb.WriteString("#include \"servant/Servant.h\"\n")
+	}
 	sb.WriteString("using namespace std;\n")
 
 	// Include dependencies
@@ -88,7 +157,7 @@ func (g *Generator) generateNamespace(doc *ast.Document, ns *ast.Namespace, base
 		sb.WriteString("\n")
 	}
 
-	// Generate structs (no forward declarations)
+	// Generate structs
 	for i, s := range ns.Structs {
 		if i > 0 {
 			sb.WriteString("\n")
@@ -98,11 +167,12 @@ func (g *Generator) generateNamespace(doc *ast.Document, ns *ast.Namespace, base
 
 	// Generate interfaces
 	for _, iface := range ns.Interfaces {
+		sb.WriteString("\n")
 		sb.WriteString(g.generateInterface(iface, ns.Name))
 		sb.WriteString("\n")
 	}
 
-	// Close namespace with trailing newlines to match C++ version
+	// Close namespace
 	sb.WriteString("\n\n}\n\n\n\n")
 
 	// End header guard
@@ -120,7 +190,6 @@ func (g *Generator) generateNamespace(doc *ast.Document, ns *ast.Namespace, base
 func (g *Generator) generateEnum(e *ast.Enum) string {
 	var sb strings.Builder
 
-	// Enum definition with trailing comma on all values
 	sb.WriteString(fmt.Sprintf("    enum %s\n    {\n", e.Name))
 	for _, m := range e.Members {
 		sb.WriteString(fmt.Sprintf("        %s = %d,\n", m.Name, m.Value))
@@ -159,8 +228,14 @@ func (g *Generator) generateConst(c *ast.Const) string {
 func (g *Generator) generateStruct(s *ast.Struct, nsName string) string {
 	var sb strings.Builder
 
-	// Calculate MD5 for the struct (same algorithm as C++ version)
 	md5Hash := g.calculateStructMD5(s, nsName)
+
+	// Sort fields by Tag for wire compatibility without mutating AST.
+	sortedFields := make([]*ast.Field, len(s.Fields))
+	copy(sortedFields, s.Fields)
+	sort.SliceStable(sortedFields, func(i, j int) bool {
+		return sortedFields[i].Tag < sortedFields[j].Tag
+	})
 
 	sb.WriteString(fmt.Sprintf("    struct %s : public tars::TarsStructBase\n", s.Name))
 	sb.WriteString("    {\n")
@@ -184,16 +259,22 @@ func (g *Generator) generateStruct(s *ast.Struct, nsName string) string {
 	sb.WriteString("            resetDefautlt();\n")
 	sb.WriteString("        }\n")
 
-	// resetDefault method
+	// resetDefautlt method
 	sb.WriteString("        void resetDefautlt()\n")
 	sb.WriteString("        {\n")
 	for _, f := range s.Fields {
+		if _, isE := g.isEnum(f.Type, nsName); isE {
+			if f.HasDefault && f.DefaultValue != "" {
+				sb.WriteString(fmt.Sprintf("            %s = %s;\n", f.Name, f.DefaultValue))
+			} else {
+				sb.WriteString(fmt.Sprintf("            %s = (%s)0;\n", f.Name, g.toCppTypeWithNs(f.Type, nsName)))
+			}
+			continue
+		}
 		defaultVal := g.getCppDefault(f)
 		if defaultVal != "" {
 			sb.WriteString(fmt.Sprintf("            %s = %s;\n", f.Name, defaultVal))
 		} else {
-			// For custom types, call resetDefautlt()
-			// For vectors and maps, call clear()
 			switch f.Type.(type) {
 			case *ast.CustomType:
 				sb.WriteString(fmt.Sprintf("            %s.resetDefautlt();\n", f.Name))
@@ -204,51 +285,57 @@ func (g *Generator) generateStruct(s *ast.Struct, nsName string) string {
 	}
 	sb.WriteString("        }\n")
 
-	// writeTo method with optional field optimization (matching C++ version behavior)
+	// writeTo method
 	sb.WriteString("        template<typename WriterT>\n")
 	sb.WriteString("        void writeTo(tars::TarsOutputStream<WriterT>& _os) const\n")
 	sb.WriteString("        {\n")
-	for _, f := range s.Fields {
+	for _, f := range sortedFields {
+		if _, isE := g.isEnum(f.Type, nsName); isE {
+			sb.WriteString(fmt.Sprintf("            _os.write((tars::Int32)%s, %d);\n", f.Name, f.Tag))
+			continue
+		}
 		if f.IsRequired {
 			sb.WriteString(fmt.Sprintf("            _os.write(%s, %d);\n", f.Name, f.Tag))
-		} else {
-			// For optional fields, check if value differs from default (like C++ version)
-			switch ft := f.Type.(type) {
-			case *ast.BuiltinType:
-				switch ft.Kind {
-				case ast.KindBool:
-					sb.WriteString(fmt.Sprintf("            if (%s != false)\n", f.Name))
-					sb.WriteString("            {\n")
-					sb.WriteString(fmt.Sprintf("                _os.write(%s, %d);\n", f.Name, f.Tag))
-					sb.WriteString("            }\n")
-				case ast.KindByte, ast.KindShort, ast.KindInt, ast.KindLong:
-					sb.WriteString(fmt.Sprintf("            if (%s != 0)\n", f.Name))
-					sb.WriteString("            {\n")
-					sb.WriteString(fmt.Sprintf("                _os.write(%s, %d);\n", f.Name, f.Tag))
-					sb.WriteString("            }\n")
-				case ast.KindFloat, ast.KindDouble:
-					sb.WriteString(fmt.Sprintf("            if (!tars::TC_Common::equal(%s, (double)0))\n", f.Name))
-					sb.WriteString("            {\n")
-					sb.WriteString(fmt.Sprintf("                _os.write(%s, %d);\n", f.Name, f.Tag))
-					sb.WriteString("            }\n")
-				case ast.KindString:
-					sb.WriteString(fmt.Sprintf("            if (%s != \"\")\n", f.Name))
-					sb.WriteString("            {\n")
-					sb.WriteString(fmt.Sprintf("                _os.write(%s, %d);\n", f.Name, f.Tag))
-					sb.WriteString("            }\n")
-				default:
-					sb.WriteString(fmt.Sprintf("            _os.write(%s, %d);\n", f.Name, f.Tag))
-				}
-			case *ast.VectorType, *ast.MapType:
-				// For vectors and maps, check if empty
-				sb.WriteString(fmt.Sprintf("            if (!%s.empty())\n", f.Name))
+			continue
+		}
+		// Optional field optimization matching upstream tars2cpp
+		switch ft := f.Type.(type) {
+		case *ast.BuiltinType:
+			defVal := g.getCppDefault(f)
+			switch ft.Kind {
+			case ast.KindBool:
+				// Always write bool (matches upstream tars2cpp)
+				sb.WriteString(fmt.Sprintf("            _os.write(%s, %d);\n", f.Name, f.Tag))
+			case ast.KindByte, ast.KindShort, ast.KindInt, ast.KindLong:
+				sb.WriteString(fmt.Sprintf("            if (%s != %s)\n", f.Name, defVal))
+				sb.WriteString("            {\n")
+				sb.WriteString(fmt.Sprintf("                _os.write(%s, %d);\n", f.Name, f.Tag))
+				sb.WriteString("            }\n")
+			case ast.KindFloat:
+				sb.WriteString(fmt.Sprintf("            if (!tars::TC_Common::equal(%s, (float)%s))\n", f.Name, defVal))
+				sb.WriteString("            {\n")
+				sb.WriteString(fmt.Sprintf("                _os.write(%s, %d);\n", f.Name, f.Tag))
+				sb.WriteString("            }\n")
+			case ast.KindDouble:
+				sb.WriteString(fmt.Sprintf("            if (!tars::TC_Common::equal(%s, (double)%s))\n", f.Name, defVal))
+				sb.WriteString("            {\n")
+				sb.WriteString(fmt.Sprintf("                _os.write(%s, %d);\n", f.Name, f.Tag))
+				sb.WriteString("            }\n")
+			case ast.KindString:
+				sb.WriteString(fmt.Sprintf("            if (%s != %s)\n", f.Name, defVal))
 				sb.WriteString("            {\n")
 				sb.WriteString(fmt.Sprintf("                _os.write(%s, %d);\n", f.Name, f.Tag))
 				sb.WriteString("            }\n")
 			default:
-				// For custom types - just write
 				sb.WriteString(fmt.Sprintf("            _os.write(%s, %d);\n", f.Name, f.Tag))
 			}
+		case *ast.VectorType, *ast.MapType:
+			sb.WriteString(fmt.Sprintf("            if (!%s.empty())\n", f.Name))
+			sb.WriteString("            {\n")
+			sb.WriteString(fmt.Sprintf("                _os.write(%s, %d);\n", f.Name, f.Tag))
+			sb.WriteString("            }\n")
+		default:
+			sb.WriteString(fmt.Sprintf("            _os.write(%s, %d);\n", f.Name, f.Tag))
 		}
 	}
 	sb.WriteString("        }\n")
@@ -258,12 +345,19 @@ func (g *Generator) generateStruct(s *ast.Struct, nsName string) string {
 	sb.WriteString("        void readFrom(tars::TarsInputStream<ReaderT>& _is)\n")
 	sb.WriteString("        {\n")
 	sb.WriteString("            resetDefautlt();\n")
-	for _, f := range s.Fields {
+	for _, f := range sortedFields {
 		required := "true"
 		if !f.IsRequired {
 			required = "false"
 		}
-		sb.WriteString(fmt.Sprintf("            _is.read(%s, %d, %s);\n", f.Name, f.Tag, required))
+		if _, isE := g.isEnum(f.Type, nsName); isE {
+			cppType := g.toCppTypeWithNs(f.Type, nsName)
+			sb.WriteString(fmt.Sprintf("            tars::Int32 eTemp%d = (tars::Int32)%s;\n", f.Tag, f.Name))
+			sb.WriteString(fmt.Sprintf("            _is.read(eTemp%d, %d, %s);\n", f.Tag, f.Tag, required))
+			sb.WriteString(fmt.Sprintf("            %s = (%s)eTemp%d;\n", f.Name, cppType, f.Tag))
+		} else {
+			sb.WriteString(fmt.Sprintf("            _is.read(%s, %d, %s);\n", f.Name, f.Tag, required))
+		}
 	}
 	sb.WriteString("        }\n")
 
@@ -272,7 +366,11 @@ func (g *Generator) generateStruct(s *ast.Struct, nsName string) string {
 	sb.WriteString("        {\n")
 	sb.WriteString("            tars::JsonValueObjPtr p = new tars::JsonValueObj();\n")
 	for _, f := range s.Fields {
-		sb.WriteString(fmt.Sprintf("            p->value[\"%s\"] = tars::JsonOutput::writeJson(%s);\n", f.Name, f.Name))
+		if _, isE := g.isEnum(f.Type, nsName); isE {
+			sb.WriteString(fmt.Sprintf("            p->value[\"%s\"] = tars::JsonOutput::writeJson((tars::Int32)%s);\n", f.Name, f.Name))
+		} else {
+			sb.WriteString(fmt.Sprintf("            p->value[\"%s\"] = tars::JsonOutput::writeJson(%s);\n", f.Name, f.Name))
+		}
 	}
 	sb.WriteString("            return p;\n")
 	sb.WriteString("        }\n")
@@ -299,7 +397,12 @@ func (g *Generator) generateStruct(s *ast.Struct, nsName string) string {
 		if !f.IsRequired {
 			required = "false"
 		}
-		sb.WriteString(fmt.Sprintf("            tars::JsonInput::readJson(%s,pObj->value[\"%s\"], %s);\n", f.Name, f.Name, required))
+		if _, isE := g.isEnum(f.Type, nsName); isE {
+			cppType := g.toCppTypeWithNs(f.Type, nsName)
+			sb.WriteString(fmt.Sprintf("            {\n                tars::Int32 eTemp = (tars::Int32)%s;\n                tars::JsonInput::readJson(eTemp, pObj->value[\"%s\"], %s);\n                %s = (%s)eTemp;\n            }\n", f.Name, f.Name, required, f.Name, cppType))
+		} else {
+			sb.WriteString(fmt.Sprintf("            tars::JsonInput::readJson(%s,pObj->value[\"%s\"], %s);\n", f.Name, f.Name, required))
+		}
 	}
 	sb.WriteString("        }\n")
 
@@ -314,7 +417,11 @@ func (g *Generator) generateStruct(s *ast.Struct, nsName string) string {
 	sb.WriteString("        {\n")
 	sb.WriteString("            tars::TarsDisplayer _ds(_os, _level);\n")
 	for _, f := range s.Fields {
-		sb.WriteString(fmt.Sprintf("            _ds.display(%s,\"%s\");\n", f.Name, f.Name))
+		if _, isE := g.isEnum(f.Type, nsName); isE {
+			sb.WriteString(fmt.Sprintf("            _ds.display((tars::Int32)%s,\"%s\");\n", f.Name, f.Name))
+		} else {
+			sb.WriteString(fmt.Sprintf("            _ds.display(%s,\"%s\");\n", f.Name, f.Name))
+		}
 	}
 	sb.WriteString("            return _os;\n")
 	sb.WriteString("        }\n")
@@ -328,12 +435,16 @@ func (g *Generator) generateStruct(s *ast.Struct, nsName string) string {
 		if i == len(s.Fields)-1 {
 			sep = "false"
 		}
-		sb.WriteString(fmt.Sprintf("            _ds.displaySimple(%s, %s);\n", f.Name, sep))
+		if _, isE := g.isEnum(f.Type, nsName); isE {
+			sb.WriteString(fmt.Sprintf("            _ds.displaySimple((tars::Int32)%s, %s);\n", f.Name, sep))
+		} else {
+			sb.WriteString(fmt.Sprintf("            _ds.displaySimple(%s, %s);\n", f.Name, sep))
+		}
 	}
 	sb.WriteString("            return _os;\n")
 	sb.WriteString("        }\n")
 
-	// Fields in public section at the end
+	// Fields
 	sb.WriteString("    public:\n")
 	for _, f := range s.Fields {
 		cppType := g.toCppTypeWithNs(f.Type, nsName)
@@ -345,19 +456,23 @@ func (g *Generator) generateStruct(s *ast.Struct, nsName string) string {
 	// Comparison operators
 	sb.WriteString(fmt.Sprintf("    inline bool operator==(const %s&l, const %s&r)\n", s.Name, s.Name))
 	sb.WriteString("    {\n")
-	sb.WriteString("        return ")
-	for i, f := range s.Fields {
-		if i > 0 {
-			sb.WriteString(" && ")
+	if len(s.Fields) == 0 {
+		sb.WriteString("        (void)l; (void)r;\n        return true;\n")
+	} else {
+		sb.WriteString("        return ")
+		for i, f := range s.Fields {
+			if i > 0 {
+				sb.WriteString(" && ")
+			}
+			if bt, ok := f.Type.(*ast.BuiltinType); ok && (bt.Kind == ast.KindFloat || bt.Kind == ast.KindDouble) {
+				sb.WriteString(fmt.Sprintf("tars::TC_Common::equal(l.%s,r.%s)", f.Name, f.Name))
+			} else {
+				sb.WriteString(fmt.Sprintf("l.%s == r.%s", f.Name, f.Name))
+			}
 		}
-		// For float/double types, use tars::TC_Common::equal()
-		if bt, ok := f.Type.(*ast.BuiltinType); ok && (bt.Kind == ast.KindFloat || bt.Kind == ast.KindDouble) {
-			sb.WriteString(fmt.Sprintf("tars::TC_Common::equal(l.%s,r.%s)", f.Name, f.Name))
-		} else {
-			sb.WriteString(fmt.Sprintf("l.%s == r.%s", f.Name, f.Name))
-		}
+		sb.WriteString(";\n")
 	}
-	sb.WriteString(";\n    }\n")
+	sb.WriteString("    }\n")
 
 	sb.WriteString(fmt.Sprintf("    inline bool operator!=(const %s&l, const %s&r)\n", s.Name, s.Name))
 	sb.WriteString("    {\n")
@@ -384,9 +499,6 @@ func (g *Generator) generateStruct(s *ast.Struct, nsName string) string {
 }
 
 func (g *Generator) calculateStructMD5(s *ast.Struct, nsName string) string {
-	// Create a string representation of the struct for MD5 (matching C++ version's algorithm)
-	// C++ version: "_" + type + "_" + type + ...
-	// Custom types need namespace prefix (e.g., News::ProcessTimeStamp)
 	var sb strings.Builder
 	for _, f := range s.Fields {
 		cppType := g.toCppTypeWithNs(f.Type, nsName)
@@ -400,91 +512,326 @@ func (g *Generator) calculateStructMD5(s *ast.Struct, nsName string) string {
 func (g *Generator) generateInterface(iface *ast.Interface, nsName string) string {
 	var sb strings.Builder
 
-	// Proxy class
-	sb.WriteString(fmt.Sprintf("    class %sPrx : public tars::ServantProxy\n", iface.Name))
+	// Proxy class (matches upstream TarsCpp naming: <Iface>Proxy + typedef TC_AutoPtr<<Iface>Proxy> <Iface>Prx)
+	sb.WriteString("    /* proxy for client */\n")
+	sb.WriteString(fmt.Sprintf("    class %sProxy : public tars::ServantProxy\n", iface.Name))
 	sb.WriteString("    {\n")
 	sb.WriteString("    public:\n")
-	sb.WriteString(fmt.Sprintf("        typedef std::shared_ptr<%sPrx> ptr;\n\n", iface.Name))
+	sb.WriteString("        typedef map<string, string> TARS_CONTEXT;\n\n")
 
-	// Methods
 	for _, op := range iface.Operations {
-		sb.WriteString(g.generateProxyMethod(op))
+		sb.WriteString(g.generateProxyMethod(op, nsName))
+		sb.WriteString("\n")
+		sb.WriteString(g.generateProxyAsyncMethod(op, nsName))
 		sb.WriteString("\n")
 	}
 
-	sb.WriteString(fmt.Sprintf("        %sPrx* tars_hash(int64_t key)\n", iface.Name))
+	sb.WriteString(fmt.Sprintf("        %sProxy* tars_hash(size_t key)\n", iface.Name))
 	sb.WriteString("        {\n")
-	sb.WriteString(fmt.Sprintf("            return (%sPrx*)ServantProxy::tars_hash(key);\n", iface.Name))
-	sb.WriteString("        }\n")
+	sb.WriteString(fmt.Sprintf("            return (%sProxy*)ServantProxy::tars_hash(key);\n", iface.Name))
+	sb.WriteString("        }\n\n")
 
-	sb.WriteString("    };\n\n")
+	sb.WriteString(fmt.Sprintf("        %sProxy* tars_consistent_hash(size_t key)\n", iface.Name))
+	sb.WriteString("        {\n")
+	sb.WriteString(fmt.Sprintf("            return (%sProxy*)ServantProxy::tars_consistent_hash(key);\n", iface.Name))
+	sb.WriteString("        }\n\n")
+
+	sb.WriteString(fmt.Sprintf("        %sProxy* tars_set_timeout(int msecond)\n", iface.Name))
+	sb.WriteString("        {\n")
+	sb.WriteString(fmt.Sprintf("            return (%sProxy*)ServantProxy::tars_set_timeout(msecond);\n", iface.Name))
+	sb.WriteString("        }\n\n")
+
+	sb.WriteString(fmt.Sprintf("        static const char* tars_prxname() { return \"%sProxy\"; }\n", iface.Name))
+	sb.WriteString("    };\n")
+	sb.WriteString(fmt.Sprintf("    typedef tars::TC_AutoPtr<%sProxy> %sPrx;\n\n", iface.Name, iface.Name))
 
 	// Servant class
+	sb.WriteString("    /* servant for server */\n")
 	sb.WriteString(fmt.Sprintf("    class %s : public tars::Servant\n", iface.Name))
 	sb.WriteString("    {\n")
 	sb.WriteString("    public:\n")
 	sb.WriteString(fmt.Sprintf("        virtual ~%s() {}\n\n", iface.Name))
 
 	for _, op := range iface.Operations {
-		sb.WriteString(g.generateServantMethod(op))
+		sb.WriteString(g.generateServantMethod(op, nsName))
 		sb.WriteString("\n")
 	}
 
+	sb.WriteString("    public:\n")
+	sb.WriteString("        int onDispatch(tars::TarsCurrentPtr _current, vector<char> &_sResponseBuffer)\n")
+	sb.WriteString("        {\n")
+	sb.WriteString("            const std::string& _funcName = _current->getFuncName();\n")
+	for i, op := range iface.Operations {
+		if i == 0 {
+			sb.WriteString(fmt.Sprintf("            if (_funcName == %q)\n", op.Name))
+		} else {
+			sb.WriteString(fmt.Sprintf("            else if (_funcName == %q)\n", op.Name))
+		}
+		sb.WriteString("            {\n")
+		sb.WriteString(g.generateServantDispatchCase(op, nsName))
+		sb.WriteString("            }\n")
+	}
+	sb.WriteString("            return tars::TARSSERVERNOFUNCERR;\n")
+	sb.WriteString("        }\n")
 	sb.WriteString("    };\n")
 
 	return sb.String()
 }
 
-func (g *Generator) generateProxyMethod(op *ast.Operation) string {
+func (g *Generator) formatCppParamDecl(p *ast.ParamDecl, nsName string) string {
+	cppType := g.toCppTypeWithNs(p.Type, nsName)
+	if p.IsOut {
+		return fmt.Sprintf("%s &%s", cppType, p.Name)
+	}
+	if g.isSimpleCppType(p.Type, nsName) {
+		return fmt.Sprintf("%s %s", cppType, p.Name)
+	}
+	return fmt.Sprintf("const %s &%s", cppType, p.Name)
+}
+
+func (g *Generator) emitCppWriteParam(sb *strings.Builder, indent, varName string, t ast.Type, tag int, nsName string) {
+	if _, isE := g.isEnum(t, nsName); isE {
+		sb.WriteString(fmt.Sprintf("%s_os.write((tars::Int32)%s, %d);\n", indent, varName, tag))
+	} else {
+		sb.WriteString(fmt.Sprintf("%s_os.write(%s, %d);\n", indent, varName, tag))
+	}
+}
+
+func (g *Generator) emitCppReadParam(sb *strings.Builder, indent, varName string, t ast.Type, tag int, require bool, nsName string) {
+	reqStr := "true"
+	if !require {
+		reqStr = "false"
+	}
+	if _, isE := g.isEnum(t, nsName); isE {
+		cppType := g.toCppTypeWithNs(t, nsName)
+		sb.WriteString(fmt.Sprintf("%stars::Int32 eTemp%d = (tars::Int32)%s;\n", indent, tag, varName))
+		sb.WriteString(fmt.Sprintf("%s_is.read(eTemp%d, %d, %s);\n", indent, tag, tag, reqStr))
+		sb.WriteString(fmt.Sprintf("%s%s = (%s)eTemp%d;\n", indent, varName, cppType, tag))
+	} else {
+		sb.WriteString(fmt.Sprintf("%s_is.read(%s, %d, %s);\n", indent, varName, tag, reqStr))
+	}
+}
+
+func (g *Generator) emitCppVarInit(t ast.Type, nsName string) string {
+	if _, isE := g.isEnum(t, nsName); isE {
+		return fmt.Sprintf(" = (%s)0", g.toCppTypeWithNs(t, nsName))
+	}
+	def := g.getTypeDefault(t)
+	if def != "" && def != "\"\"" {
+		return " = " + def
+	}
+	return ""
+}
+
+func isVoidCpp(t ast.Type) bool {
+	if t == nil {
+		return true
+	}
+	bt, ok := t.(*ast.BuiltinType)
+	return ok && bt.Kind == ast.KindVoid
+}
+
+func (g *Generator) generateProxyMethod(op *ast.Operation, nsName string) string {
 	var sb strings.Builder
 
-	returnType := g.toCppType(op.ReturnType)
-	if returnType == "" {
+	hasRet := !isVoidCpp(op.ReturnType)
+	returnType := g.toCppTypeWithNs(op.ReturnType, nsName)
+	if !hasRet {
 		returnType = "void"
 	}
 
 	var params []string
 	for _, p := range op.Params {
-		cppType := g.toCppType(p.Type)
-		if p.IsOut {
-			params = append(params, fmt.Sprintf("%s& %s", cppType, p.Name))
-		} else {
-			params = append(params, fmt.Sprintf("const %s& %s", cppType, p.Name))
-		}
+		params = append(params, g.formatCppParamDecl(p, nsName))
 	}
-	params = append(params, "const map<string, string>& context = TARS_CONTEXT()")
+	params = append(params, "const map<string, string> &context = TARS_CONTEXT()")
+	params = append(params, "map<string, string> *pResponseContext = NULL")
 
 	sb.WriteString(fmt.Sprintf("        %s %s(%s)\n", returnType, op.Name, strings.Join(params, ", ")))
 	sb.WriteString("        {\n")
-	sb.WriteString("            // TODO: Implement proxy call\n")
-	if returnType != "void" {
-		sb.WriteString(fmt.Sprintf("            return %s;\n", g.getTypeDefault(op.ReturnType)))
+	sb.WriteString("            tars::TarsOutputStream<tars::BufferWriterVector> _os;\n")
+	for i, p := range op.Params {
+		g.emitCppWriteParam(&sb, "            ", p.Name, p.Type, i+1, nsName)
 	}
-	sb.WriteString("        }\n")
+	sb.WriteString("            std::map<string, string> _mStatus;\n")
+	sb.WriteString(fmt.Sprintf("            shared_ptr<tars::ResponsePacket> rep = tars_invoke(tars::TARSNORMAL, %q, _os, context, _mStatus);\n", op.Name))
+	sb.WriteString("            if (pResponseContext)\n")
+	sb.WriteString("            {\n")
+	sb.WriteString("                pResponseContext->swap(rep->context);\n")
+	sb.WriteString("            }\n")
 
+	hasOut := false
+	for _, p := range op.Params {
+		if p.IsOut {
+			hasOut = true
+			break
+		}
+	}
+
+	if hasRet || hasOut {
+		sb.WriteString("            tars::TarsInputStream<tars::BufferReader> _is;\n")
+		sb.WriteString("            _is.setBuffer(rep->sBuffer);\n")
+		if hasRet {
+			sb.WriteString(fmt.Sprintf("            %s _ret%s;\n", returnType, g.emitCppVarInit(op.ReturnType, nsName)))
+			g.emitCppReadParam(&sb, "            ", "_ret", op.ReturnType, 0, true, nsName)
+		}
+		for i, p := range op.Params {
+			if p.IsOut {
+				g.emitCppReadParam(&sb, "            ", p.Name, p.Type, i+1, true, nsName)
+			}
+		}
+		if hasRet {
+			sb.WriteString("            return _ret;\n")
+		}
+	}
+
+	sb.WriteString("        }\n")
 	return sb.String()
 }
 
-func (g *Generator) generateServantMethod(op *ast.Operation) string {
+func (g *Generator) generateProxyAsyncMethod(op *ast.Operation, nsName string) string {
 	var sb strings.Builder
 
-	returnType := g.toCppType(op.ReturnType)
-	if returnType == "" {
+	var params []string
+	params = append(params, "const tars::ServantProxyCallbackPtr &callback")
+	for _, p := range op.Params {
+		if p.IsOut {
+			continue
+		}
+		params = append(params, g.formatCppParamDecl(p, nsName))
+	}
+	params = append(params, "const map<string, string> &context = TARS_CONTEXT()")
+
+	sb.WriteString(fmt.Sprintf("        void async_%s(%s)\n", op.Name, strings.Join(params, ", ")))
+	sb.WriteString("        {\n")
+	sb.WriteString("            tars::TarsOutputStream<tars::BufferWriterVector> _os;\n")
+	for i, p := range op.Params {
+		if p.IsOut {
+			continue
+		}
+		g.emitCppWriteParam(&sb, "            ", p.Name, p.Type, i+1, nsName)
+	}
+	sb.WriteString("            std::map<string, string> _mStatus;\n")
+	sb.WriteString(fmt.Sprintf("            tars_invoke_async(callback ? tars::TARSNORMAL : tars::TARSONEWAY, %q, _os, context, _mStatus, callback);\n", op.Name))
+	sb.WriteString("        }\n")
+	return sb.String()
+}
+
+func (g *Generator) generateServantMethod(op *ast.Operation, nsName string) string {
+	returnType := g.toCppTypeWithNs(op.ReturnType, nsName)
+	if isVoidCpp(op.ReturnType) {
 		returnType = "void"
 	}
 
 	var params []string
 	for _, p := range op.Params {
-		cppType := g.toCppType(p.Type)
-		if p.IsOut {
-			params = append(params, fmt.Sprintf("%s& %s", cppType, p.Name))
-		} else {
-			params = append(params, fmt.Sprintf("const %s& %s", cppType, p.Name))
-		}
+		params = append(params, g.formatCppParamDecl(p, nsName))
 	}
 	params = append(params, "tars::TarsCurrentPtr current")
 
-	sb.WriteString(fmt.Sprintf("        virtual %s %s(%s) = 0;\n", returnType, op.Name, strings.Join(params, ", ")))
+	return fmt.Sprintf("        virtual %s %s(%s) = 0;\n", returnType, op.Name, strings.Join(params, ", "))
+}
+
+func (g *Generator) generateServantDispatchCase(op *ast.Operation, nsName string) string {
+	var sb strings.Builder
+	hasRet := !isVoidCpp(op.ReturnType)
+
+	sb.WriteString("                tars::TarsInputStream<tars::BufferReader> _is;\n")
+	sb.WriteString("                _is.setBuffer(_current->getRequestBuffer());\n")
+
+	for _, p := range op.Params {
+		cppType := g.toCppTypeWithNs(p.Type, nsName)
+		sb.WriteString(fmt.Sprintf("                %s %s%s;\n", cppType, p.Name, g.emitCppVarInit(p.Type, nsName)))
+	}
+
+	if len(op.Params) > 0 {
+		sb.WriteString("                if (_current->getRequestVersion() == tars::TUPVERSION)\n")
+		sb.WriteString("                {\n")
+		sb.WriteString("                    UniAttribute<tars::BufferWriterVector, tars::BufferReader> _tarsAttr_;\n")
+		sb.WriteString("                    _tarsAttr_.setVersion(_current->getRequestVersion());\n")
+		sb.WriteString("                    _tarsAttr_.decode(_current->getRequestBuffer());\n")
+		for _, p := range op.Params {
+			if _, isE := g.isEnum(p.Type, nsName); isE {
+				cppType := g.toCppTypeWithNs(p.Type, nsName)
+				if !p.IsOut {
+					sb.WriteString(fmt.Sprintf("                    %s = (%s)_tarsAttr_.get<tars::Int32>(%q);\n", p.Name, cppType, p.Name))
+				} else {
+					sb.WriteString(fmt.Sprintf("                    %s = (%s)_tarsAttr_.getByDefault<tars::Int32>(%q, (tars::Int32)%s);\n", p.Name, cppType, p.Name, p.Name))
+				}
+			} else {
+				if !p.IsOut {
+					sb.WriteString(fmt.Sprintf("                    _tarsAttr_.get(%q, %s);\n", p.Name, p.Name))
+				} else {
+					sb.WriteString(fmt.Sprintf("                    _tarsAttr_.getByDefault(%q, %s, %s);\n", p.Name, p.Name, p.Name))
+				}
+			}
+		}
+		sb.WriteString("                }\n")
+		sb.WriteString("                else\n")
+		sb.WriteString("                {\n")
+		for i, p := range op.Params {
+			g.emitCppReadParam(&sb, "                    ", p.Name, p.Type, i+1, !p.IsOut, nsName)
+		}
+		sb.WriteString("                }\n")
+	}
+
+	// Call servant method
+	var callArgs []string
+	for _, p := range op.Params {
+		callArgs = append(callArgs, p.Name)
+	}
+	callArgs = append(callArgs, "_current")
+
+	if hasRet {
+		retType := g.toCppTypeWithNs(op.ReturnType, nsName)
+		sb.WriteString(fmt.Sprintf("                %s _ret = %s(%s);\n", retType, op.Name, strings.Join(callArgs, ", ")))
+	} else {
+		sb.WriteString(fmt.Sprintf("                %s(%s);\n", op.Name, strings.Join(callArgs, ", ")))
+	}
+
+	// Encode response if response is expected
+	sb.WriteString("                if (_current->isResponse())\n")
+	sb.WriteString("                {\n")
+	sb.WriteString("                    if (_current->getRequestVersion() == tars::TUPVERSION)\n")
+	sb.WriteString("                    {\n")
+	sb.WriteString("                        UniAttribute<tars::BufferWriterVector, tars::BufferReader> _tarsAttr_;\n")
+	sb.WriteString("                        _tarsAttr_.setVersion(_current->getRequestVersion());\n")
+	if hasRet {
+		if _, isE := g.isEnum(op.ReturnType, nsName); isE {
+			sb.WriteString("                        _tarsAttr_.put(\"\", (tars::Int32)_ret);\n")
+			sb.WriteString("                        _tarsAttr_.put(\"tars_ret\", (tars::Int32)_ret);\n")
+		} else {
+			sb.WriteString("                        _tarsAttr_.put(\"\", _ret);\n")
+			sb.WriteString("                        _tarsAttr_.put(\"tars_ret\", _ret);\n")
+		}
+	}
+	for _, p := range op.Params {
+		if !p.IsOut {
+			continue
+		}
+		if _, isE := g.isEnum(p.Type, nsName); isE {
+			sb.WriteString(fmt.Sprintf("                        _tarsAttr_.put(%q, (tars::Int32)%s);\n", p.Name, p.Name))
+		} else {
+			sb.WriteString(fmt.Sprintf("                        _tarsAttr_.put(%q, %s);\n", p.Name, p.Name))
+		}
+	}
+	sb.WriteString("                        _tarsAttr_.encode(_sResponseBuffer);\n")
+	sb.WriteString("                    }\n")
+	sb.WriteString("                    else\n")
+	sb.WriteString("                    {\n")
+	sb.WriteString("                        tars::TarsOutputStream<tars::BufferWriterVector> _os;\n")
+	if hasRet {
+		g.emitCppWriteParam(&sb, "                        ", "_ret", op.ReturnType, 0, nsName)
+	}
+	for i, p := range op.Params {
+		if p.IsOut {
+			g.emitCppWriteParam(&sb, "                        ", p.Name, p.Type, i+1, nsName)
+		}
+	}
+	sb.WriteString("                        _os.swap(_sResponseBuffer);\n")
+	sb.WriteString("                    }\n")
+	sb.WriteString("                }\n")
+	sb.WriteString("                return tars::TARSSERVERSUCCESS;\n")
 
 	return sb.String()
 }
@@ -506,25 +853,18 @@ func (g *Generator) toCppTypeWithNs(t ast.Type, nsName string) string {
 		case ast.KindBool:
 			return "tars::Bool"
 		case ast.KindByte:
-			// Byte is always Char (unsigned byte gets promoted to Short by parser)
 			return "tars::Char"
 		case ast.KindShort:
-			// unsigned byte in tars is promoted to Short(unsigned) by parser
-			// C++ maps it back to UInt8
 			if v.IsUnsigned {
 				return "tars::UInt8"
 			}
 			return "tars::Short"
 		case ast.KindInt:
-			// unsigned short in tars is promoted to Int(unsigned) by parser
-			// C++ maps it back to UInt16
 			if v.IsUnsigned {
 				return "tars::UInt16"
 			}
 			return "tars::Int32"
 		case ast.KindLong:
-			// unsigned int in tars is promoted to Long(unsigned) by parser
-			// C++ maps it back to UInt32
 			if v.IsUnsigned {
 				return "tars::UInt32"
 			}
@@ -537,13 +877,16 @@ func (g *Generator) toCppTypeWithNs(t ast.Type, nsName string) string {
 			return "std::string"
 		}
 	case *ast.VectorType:
-		if bt, ok := v.ElementType.(*ast.BuiltinType); ok && bt.Kind == ast.KindByte {
+		if bt, ok := v.ElementType.(*ast.BuiltinType); ok && bt.Kind == ast.KindByte && !bt.IsUnsigned {
 			return "vector<tars::Char>"
 		}
 		return fmt.Sprintf("vector<%s>", g.toCppTypeWithNs(v.ElementType, nsName))
 	case *ast.MapType:
 		return fmt.Sprintf("map<%s, %s>", g.toCppTypeWithNs(v.KeyType, nsName), g.toCppTypeWithNs(v.ValueType, nsName))
 	case *ast.CustomType:
+		if strings.Contains(v.Name, "::") {
+			return v.Name
+		}
 		if nsName != "" {
 			return nsName + "::" + v.Name
 		}

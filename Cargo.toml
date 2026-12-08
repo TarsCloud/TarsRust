@@ -9,6 +9,7 @@ members = [
     "tars-rpc",
     "tars",
     "examples/hello-rs",
+    "examples/interop",
 ]
 default-members = ["tars"]
 

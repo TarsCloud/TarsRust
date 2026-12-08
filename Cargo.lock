@@ -618,6 +618,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "tars-interop"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "tars-core",
+ "tars-protocol",
+ "tars-rpc",
+ "tars-transport",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "tars-protocol"
 version = "0.1.0"
 dependencies = [
