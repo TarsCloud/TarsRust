@@ -1,28 +1,42 @@
-//! Tars client transport implementation
+//! Tars client transport implementation (TCP, TLS, and UDP)
+//!
+//! Aligns with `TarsGo/tars/transport/tarsclient.go`.
 
-use std::sync::{Arc, Weak};
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+
 use bytes::BytesMut;
-use tokio::net::TcpStream;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{mpsc, Notify};
 use parking_lot::Mutex;
-use tracing::{debug, error, warn, info};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, Notify};
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+use tracing::{debug, error, info, warn};
 
 use tars_core::codec::PackageStatus;
 use tars_core::{Result, TarsError};
-use super::{TarsClientConfig, ClientProtocol};
+
+use super::grace::apply_tcp_socket_options;
 use super::tls::parse_server_name;
+use super::{ClientProtocol, TarsClientConfig};
 
 /// Initial and maximum reconnect backoff durations
 const INITIAL_RECONNECT_BACKOFF_MS: u64 = 50;
 const MAX_RECONNECT_BACKOFF_MS: u64 = 2000;
+/// Maximum UDP datagram buffer size
+const UDP_BUF_SIZE: usize = 65535;
+/// Maximum retries for a failed write via `send_fail_queue`
+const MAX_SEND_RETRY: u8 = 1;
 
 /// Message to be sent
 struct SendMessage {
     data: Vec<u8>,
+    retry: u8,
+    oneway: bool,
 }
 
 /// Reason why an active connection loop ended
@@ -31,7 +45,44 @@ enum DisconnectReason {
     Idle,
 }
 
-/// Tars client for managing connection to a remote endpoint
+/// Optional pre-established transport produced by `TarsClient::reconnect()`.
+enum Preconnected {
+    Tcp(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+    Udp(UdpSocket),
+}
+
+/// Apply an optional timeout: `Duration::ZERO` means no deadline.
+async fn optional_timeout<F: Future>(
+    dur: Duration,
+    fut: F,
+) -> std::result::Result<F::Output, tokio::time::error::Elapsed> {
+    if dur.is_zero() {
+        Ok(fut.await)
+    } else {
+        tokio::time::timeout(dur, fut).await
+    }
+}
+
+/// Helper to decrement an `AtomicI32` saturating at 0. Returns the new value.
+fn saturating_dec(counter: &AtomicI32, amount: i32) -> i32 {
+    if amount <= 0 {
+        return counter.load(Ordering::Acquire);
+    }
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur <= 0 {
+            return 0;
+        }
+        let next = (cur - amount).max(0);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Tars client for managing a TCP, TLS, or UDP connection to a remote endpoint.
 pub struct TarsClient {
     /// Remote address
     address: String,
@@ -41,16 +92,26 @@ pub struct TarsClient {
     protocol: Arc<dyn ClientProtocol>,
     /// Send channel
     send_tx: mpsc::Sender<SendMessage>,
+    /// 1-slot retry queue for failed writes (matching `TarsGo/tars/transport/tarsclient.go:37,166,194`)
+    send_fail_queue: Mutex<Option<SendMessage>>,
     /// Close flag
     closed: AtomicBool,
-    /// Number of queued/in-flight writes
+    /// Draining flag (set during `grace_close` to reject new sends while waiting for in-flight RPCs)
+    draining: AtomicBool,
+    /// Whether the underlying transport is currently connected
+    connected: AtomicBool,
+    /// Number of queued/in-flight invokes (incremented on send, decremented on response/cleanup)
     invoke_num: AtomicI32,
     /// Last activity time
     last_activity: Mutex<Instant>,
+    /// Pre-connected socket established by `reconnect()` for handoff to `connection_loop`
+    preconnected: Mutex<Option<Preconnected>>,
     /// Immediate shutdown notifier
     close_notify: Arc<Notify>,
     /// Reconnect wake-up notifier
     wake_notify: Arc<Notify>,
+    /// Notified whenever `invoke_num` reaches 0 (wakes `grace_close`)
+    invoke_zero_notify: Arc<Notify>,
 }
 
 impl TarsClient {
@@ -60,18 +121,24 @@ impl TarsClient {
         protocol: Arc<dyn ClientProtocol>,
         config: TarsClientConfig,
     ) -> Arc<Self> {
-        let (send_tx, send_rx) = mpsc::channel(config.queue_len);
+        let queue_len = config.queue_len.max(1);
+        let (send_tx, send_rx) = mpsc::channel(queue_len);
 
         let client = Arc::new(Self {
             address: address.to_string(),
             config,
             protocol,
             send_tx,
+            send_fail_queue: Mutex::new(None),
             closed: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
             invoke_num: AtomicI32::new(0),
             last_activity: Mutex::new(Instant::now()),
+            preconnected: Mutex::new(None),
             close_notify: Arc::new(Notify::new()),
             wake_notify: Arc::new(Notify::new()),
+            invoke_zero_notify: Arc::new(Notify::new()),
         });
 
         // Hold a Weak reference in the background task so dropping all external Arc<TarsClient>
@@ -84,23 +151,64 @@ impl TarsClient {
         client
     }
 
-    /// Send data to the remote endpoint
+    /// Send a request to the remote endpoint (expects a response; `invoke_num` is decremented
+    /// when a `PackageStatus::Full` response is received or via `dec_invoke_num()`).
     pub async fn send(&self, data: Vec<u8>) -> Result<()> {
-        if self.closed.load(Ordering::Acquire) {
+        self.send_internal(data, false).await
+    }
+
+    /// Send a one-way request (no response expected; `invoke_num` is decremented once written).
+    pub async fn send_oneway(&self, data: Vec<u8>) -> Result<()> {
+        self.send_internal(data, true).await
+    }
+
+    async fn send_internal(&self, data: Vec<u8>, oneway: bool) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) || self.draining.load(Ordering::Acquire) {
             return Err(TarsError::ConnectionClosed);
         }
 
         self.invoke_num.fetch_add(1, Ordering::AcqRel);
         *self.last_activity.lock() = Instant::now();
 
-        if self.send_tx.send(SendMessage { data }).await.is_err() {
-            self.invoke_num.fetch_sub(1, Ordering::AcqRel);
-            return Err(TarsError::ConnectionClosed);
+        let msg = SendMessage {
+            data,
+            retry: 0,
+            oneway,
+        };
+
+        let enqueue_res = match optional_timeout(self.config.write_timeout, self.send_tx.send(msg))
+            .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(TarsError::ConnectionClosed),
+            Err(_) => Err(TarsError::Timeout(
+                self.config.write_timeout.as_millis() as u64,
+            )),
+        };
+
+        if let Err(e) = enqueue_res {
+            self.dec_invoke_num();
+            return Err(e);
         }
 
-        // Wake the loop if it is backing off so a newly recovered server responds promptly
+        // Wake the loop if it is backing off or idle
         self.wake_notify.notify_one();
         Ok(())
+    }
+
+    /// Decrement in-flight invoke count (saturating at 0).
+    ///
+    /// Useful for callers that cancel/timeout an RPC or send one-way packets via `send()`.
+    pub fn dec_invoke_num(&self) {
+        if saturating_dec(&self.invoke_num, 1) == 0 {
+            self.invoke_zero_notify.notify_waiters();
+        }
+    }
+
+    fn dec_invoke_num_by(&self, amount: i32) {
+        if saturating_dec(&self.invoke_num, amount) == 0 {
+            self.invoke_zero_notify.notify_waiters();
+        }
     }
 
     /// Check if client is closed
@@ -108,26 +216,184 @@ impl TarsClient {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Get pending invoke count
+    /// Check if the underlying transport is currently connected
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    /// Get pending/in-flight invoke count
     pub fn invoke_count(&self) -> i32 {
-        self.invoke_num.load(Ordering::Relaxed)
+        self.invoke_num.load(Ordering::Acquire)
     }
 
     /// Close the client immediately
     pub fn close(&self) {
+        self.draining.store(true, Ordering::Release);
         if !self.closed.swap(true, Ordering::AcqRel) {
+            self.connected.store(false, Ordering::Release);
+            *self.preconnected.lock() = None;
+            if self.send_fail_queue.lock().take().is_some() {
+                self.dec_invoke_num();
+            }
             self.close_notify.notify_waiters();
+            self.invoke_zero_notify.notify_waiters();
             self.protocol.on_disconnect();
         }
     }
 
-    /// Request immediate reconnection if currently backing off
+    /// Gracefully close the client, waiting up to `timeout` for all in-flight invokes
+    /// (`invoke_num <= 0`) to finish before closing the socket
+    /// (matching `TarsGo/tars/transport/tarsclient.go:108-123`).
+    pub async fn grace_close(&self, timeout: Duration) {
+        self.draining.store(true, Ordering::Release);
+
+        let deadline = Instant::now() + timeout;
+        while self.invoke_num.load(Ordering::Acquire) > 0 && !self.closed.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                debug!(
+                    "GraceClose to {} timed out with {} in-flight invokes",
+                    self.address,
+                    self.invoke_num.load(Ordering::Acquire)
+                );
+                break;
+            }
+            let wait = remaining.min(Duration::from_millis(50));
+            tokio::select! {
+                _ = self.invoke_zero_notify.notified() => {}
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+
+        self.close();
+    }
+
+    /// Actively probe connectivity and establish a transport connection if not already connected
+    /// (matching `TarsGo/tars/transport/tarsclient.go:74-76,125-152`).
+    ///
+    /// Returns `Ok(())` only if already connected or a real dial (and TLS handshake for SSL) succeeds.
     pub async fn reconnect(&self) -> Result<()> {
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.draining.load(Ordering::Acquire) {
             return Err(TarsError::ConnectionClosed);
         }
+        if self.connected.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let established = if self.config.is_udp() {
+            let sock = self.dial_udp().await?;
+            Preconnected::Udp(sock)
+        } else {
+            let tcp = self.dial_tcp().await?;
+            if self.config.is_ssl() || self.config.tls_config.is_some() {
+                let tls = self.handshake_tls(tcp).await?;
+                Preconnected::Tls(Box::new(tls))
+            } else {
+                Preconnected::Tcp(tcp)
+            }
+        };
+
+        *self.preconnected.lock() = Some(established);
         self.wake_notify.notify_one();
         Ok(())
+    }
+
+    /// Resolve address and dial a TCP stream with `TCP_NODELAY` and `SO_KEEPALIVE` enabled.
+    async fn dial_tcp(&self) -> Result<TcpStream> {
+        let dial_fut = async {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&self.address)
+                .await
+                .map_err(TarsError::Transport)?
+                .collect();
+            if addrs.is_empty() {
+                return Err(TarsError::Config(format!(
+                    "Unable to resolve address '{}'",
+                    self.address
+                )));
+            }
+
+            let mut last_err = None;
+            for addr in addrs {
+                let socket = match addr {
+                    SocketAddr::V4(_) => TcpSocket::new_v4(),
+                    SocketAddr::V6(_) => TcpSocket::new_v6(),
+                }
+                .map_err(TarsError::Transport)?;
+
+                let _ = socket.set_keepalive(true);
+                let _ = socket.set_nodelay(true);
+
+                match socket.connect(addr).await {
+                    Ok(stream) => {
+                        apply_tcp_socket_options(&stream, 0, 0, true, true);
+                        return Ok(stream);
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
+
+            Err(TarsError::Transport(last_err.unwrap_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotConnected, "TCP dial failed")
+            })))
+        };
+
+        optional_timeout(self.config.dial_timeout, dial_fut)
+            .await
+            .map_err(|_| TarsError::Timeout(self.config.dial_timeout.as_millis() as u64))?
+    }
+
+    /// Perform TLS handshake over a dialed `TcpStream`.
+    async fn handshake_tls(&self, tcp_stream: TcpStream) -> Result<TlsStream<TcpStream>> {
+        let tls_config = self
+            .config
+            .tls_config
+            .as_ref()
+            .ok_or_else(|| TarsError::Config("TLS config not set for SSL connection".into()))?;
+
+        let server_name = parse_server_name(&self.address)?;
+        let connector = TlsConnector::from(tls_config.clone());
+
+        info!("Establishing TLS connection to {}", self.address);
+        let tls_stream = optional_timeout(
+            self.config.dial_timeout,
+            connector.connect(server_name, tcp_stream),
+        )
+        .await
+        .map_err(|_| TarsError::Timeout(self.config.dial_timeout.as_millis() as u64))?
+        .map_err(|e| TarsError::Config(format!("TLS handshake failed: {}", e)))?;
+
+        info!("TLS connection established to {}", self.address);
+        Ok(tls_stream)
+    }
+
+    /// Resolve address, bind an ephemeral local UDP socket, and connect it to the remote endpoint.
+    async fn dial_udp(&self) -> Result<UdpSocket> {
+        let dial_fut = async {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&self.address)
+                .await
+                .map_err(TarsError::Transport)?
+                .collect();
+            let remote_addr = addrs.into_iter().next().ok_or_else(|| {
+                TarsError::Config(format!("Unable to resolve UDP address '{}'", self.address))
+            })?;
+
+            let bind_addr = match remote_addr {
+                SocketAddr::V4(_) => "0.0.0.0:0",
+                SocketAddr::V6(_) => "[::]:0",
+            };
+            let socket = UdpSocket::bind(bind_addr).await.map_err(TarsError::Transport)?;
+            socket
+                .connect(remote_addr)
+                .await
+                .map_err(TarsError::Transport)?;
+            Ok(socket)
+        };
+
+        optional_timeout(self.config.dial_timeout, dial_fut)
+            .await
+            .map_err(|_| TarsError::Timeout(self.config.dial_timeout.as_millis() as u64))?
     }
 
     /// Main connection loop with unbounded self-healing reconnect & exponential backoff (A1)
@@ -146,9 +412,11 @@ impl TarsClient {
             let close_notify = Arc::clone(&client.close_notify);
             let wake_notify = Arc::clone(&client.wake_notify);
 
-            let connect_res = client
+            let (was_connected, had_conn_sent, connect_res) = client
                 .connect_and_handle(&mut send_rx, &mut pending_msg)
                 .await;
+
+            client.connected.store(false, Ordering::Release);
 
             match connect_res {
                 Ok(DisconnectReason::Closed) => {
@@ -156,25 +424,51 @@ impl TarsClient {
                 }
                 Ok(DisconnectReason::Idle) => {
                     // Connection was intentionally closed due to idleness; wait until a new
-                    // message arrives before dialing again (A3).
+                    // message or reconnect probe arrives before dialing again (A3).
                     backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
                     drop(client);
 
-                    let next_msg = tokio::select! {
-                        _ = close_notify.notified() => None,
-                        msg = send_rx.recv() => msg,
+                    enum IdleWake {
+                        Close,
+                        Msg(Option<SendMessage>),
+                        Reconnect,
+                    }
+
+                    let wake = tokio::select! {
+                        _ = close_notify.notified() => IdleWake::Close,
+                        msg = send_rx.recv() => IdleWake::Msg(msg),
+                        _ = wake_notify.notified() => IdleWake::Reconnect,
                     };
-                    match next_msg {
-                        Some(m) => {
+                    match wake {
+                        IdleWake::Close => break,
+                        IdleWake::Msg(Some(m)) => {
                             pending_msg = Some(m);
                         }
-                        None => break,
+                        IdleWake::Msg(None) => break,
+                        IdleWake::Reconnect => {}
                     }
                 }
                 Err(e) => {
                     warn!("Connection error to {}: {}, will reconnect", client.address, e);
+
+                    // If we had a live connection that broke on write and there is a retry message
+                    // queued in `send_fail_queue`, attempt immediate reconnect once (matching
+                    // tarsclient.go:200). Skip `on_disconnect()` when no previously-written RPCs
+                    // were lost so the retried request's response waiter stays intact.
+                    let has_fail_retry = client.send_fail_queue.lock().is_some();
+                    if was_connected && has_fail_retry && !client.closed.load(Ordering::Acquire) {
+                        if had_conn_sent > 0 {
+                            client.protocol.on_disconnect();
+                        }
+                        backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
+                        continue;
+                    }
+
                     client.protocol.on_disconnect();
 
+                    if was_connected {
+                        backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
+                    }
                     let delay = Duration::from_millis(backoff_ms);
                     backoff_ms = (backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
                     let min_guard = Instant::now();
@@ -198,125 +492,209 @@ impl TarsClient {
 
         if let Some(client) = weak.upgrade() {
             client.closed.store(true, Ordering::Release);
+            client.connected.store(false, Ordering::Release);
+            if client.send_fail_queue.lock().take().is_some() {
+                client.dec_invoke_num();
+            }
+            if pending_msg.take().is_some() {
+                client.dec_invoke_num();
+            }
             client.protocol.on_disconnect();
         }
     }
 
-    /// Connect and handle communication
+    /// Connect and handle communication; returns `(was_connected, lost_in_flight_count, result)`.
     async fn connect_and_handle(
-        &self,
+        self: &Arc<Self>,
         send_rx: &mut mpsc::Receiver<SendMessage>,
         pending_msg: &mut Option<SendMessage>,
-    ) -> Result<DisconnectReason> {
-        // Connect with timeout, abortable on close()
-        let connect_fut = tokio::time::timeout(
-            self.config.dial_timeout,
-            TcpStream::connect(&self.address),
-        );
-        let tcp_stream = tokio::select! {
-            _ = self.close_notify.notified() => return Ok(DisconnectReason::Closed),
-            res = connect_fut => {
-                res.map_err(|_| TarsError::Timeout(self.config.dial_timeout.as_millis() as u64))?
-                    .map_err(TarsError::Transport)?
+    ) -> (bool, i32, Result<DisconnectReason>) {
+        let pre = self.preconnected.lock().take();
+
+        if self.config.is_udp() {
+            let socket = match pre {
+                Some(Preconnected::Udp(s)) => s,
+                _ => {
+                    let dial_res = tokio::select! {
+                        _ = self.close_notify.notified() => return (false, 0, Ok(DisconnectReason::Closed)),
+                        res = self.dial_udp() => res,
+                    };
+                    match dial_res {
+                        Ok(s) => s,
+                        Err(e) => return (false, 0, Err(e)),
+                    }
+                }
+            };
+            self.connected.store(true, Ordering::Release);
+            *self.last_activity.lock() = Instant::now();
+            let (lost, res) = self
+                .handle_udp_connection(socket, send_rx, pending_msg)
+                .await;
+            return (true, lost, res);
+        }
+
+        if self.config.is_ssl() || self.config.tls_config.is_some() {
+            let tls_stream = match pre {
+                Some(Preconnected::Tls(s)) => *s,
+                _ => {
+                    let tcp_stream = match pre {
+                        Some(Preconnected::Tcp(s)) => s,
+                        _ => {
+                            let dial_res = tokio::select! {
+                                _ = self.close_notify.notified() => return (false, 0, Ok(DisconnectReason::Closed)),
+                                res = self.dial_tcp() => res,
+                            };
+                            match dial_res {
+                                Ok(s) => s,
+                                Err(e) => return (false, 0, Err(e)),
+                            }
+                        }
+                    };
+                    let tls_res = tokio::select! {
+                        _ = self.close_notify.notified() => return (false, 0, Ok(DisconnectReason::Closed)),
+                        res = self.handshake_tls(tcp_stream) => res,
+                    };
+                    match tls_res {
+                        Ok(s) => s,
+                        Err(e) => return (false, 0, Err(e)),
+                    }
+                }
+            };
+            self.connected.store(true, Ordering::Release);
+            *self.last_activity.lock() = Instant::now();
+            let (read_half, write_half) = tokio::io::split(tls_stream);
+            let (lost, res) = self
+                .handle_stream_connection(read_half, write_half, send_rx, pending_msg)
+                .await;
+            return (true, lost, res);
+        }
+
+        let tcp_stream = match pre {
+            Some(Preconnected::Tcp(s)) => s,
+            _ => {
+                let dial_res = tokio::select! {
+                    _ = self.close_notify.notified() => return (false, 0, Ok(DisconnectReason::Closed)),
+                    res = self.dial_tcp() => res,
+                };
+                match dial_res {
+                    Ok(s) => s,
+                    Err(e) => return (false, 0, Err(e)),
+                }
             }
         };
 
-        // Set TCP options
-        tcp_stream.set_nodelay(true)?;
+        self.connected.store(true, Ordering::Release);
+        *self.last_activity.lock() = Instant::now();
+        let (read_half, write_half) = tcp_stream.into_split();
+        let (lost, res) = self
+            .handle_stream_connection(read_half, write_half, send_rx, pending_msg)
+            .await;
+        (true, lost, res)
+    }
 
-        // Check if TLS is enabled
-        if self.config.is_ssl() {
-            let tls_config = self
-                .config
-                .tls_config
-                .as_ref()
-                .ok_or_else(|| TarsError::Config("TLS config not set for SSL connection".into()))?;
-
-            let server_name = parse_server_name(&self.address)?;
-            let connector = TlsConnector::from(tls_config.clone());
-
-            info!("Establishing TLS connection to {}", self.address);
-
-            let tls_fut = tokio::time::timeout(
-                self.config.dial_timeout,
-                connector.connect(server_name, tcp_stream),
-            );
-            let tls_stream = tokio::select! {
-                _ = self.close_notify.notified() => return Ok(DisconnectReason::Closed),
-                res = tls_fut => {
-                    res.map_err(|_| TarsError::Timeout(self.config.dial_timeout.as_millis() as u64))?
-                        .map_err(|e| TarsError::Config(format!("TLS handshake failed: {}", e)))?
-                }
-            };
-
-            info!("TLS connection established to {}", self.address);
-
-            let (read_half, write_half) = tokio::io::split(tls_stream);
-            self.handle_connection(read_half, write_half, send_rx, pending_msg)
-                .await
+    /// Re-queue a failed message into the 1-slot `send_fail_queue` if retries remain,
+    /// otherwise drop it and decrement `invoke_num`.
+    fn requeue_failed_message(&self, mut msg: SendMessage) {
+        if msg.retry < MAX_SEND_RETRY && !self.closed.load(Ordering::Acquire) {
+            msg.retry += 1;
+            let mut slot = self.send_fail_queue.lock();
+            if slot.replace(msg).is_some() {
+                // Evicted an older retry message; account for its invoke_num
+                self.dec_invoke_num();
+            }
         } else {
-            let (read_half, write_half) = tcp_stream.into_split();
-            self.handle_connection(read_half, write_half, send_rx, pending_msg)
-                .await
+            self.dec_invoke_num();
         }
     }
 
-    /// Write a single message with timeout and always release `invoke_num`
-    async fn write_message<W: AsyncWrite + Unpin>(
+    /// Write a single message on a stream transport (TCP/TLS).
+    ///
+    /// Does NOT decrement `invoke_num` for normal requests (decrement happens when
+    /// `PackageStatus::Full` response arrives). Decrements `invoke_num` on write success
+    /// ONLY for `oneway` requests.
+    async fn write_stream_message<W: AsyncWrite + Unpin>(
         &self,
         write_half: &mut W,
         msg: SendMessage,
+        conn_sent: &AtomicI32,
     ) -> Result<()> {
         let write_timeout = self.config.write_timeout;
-        let res = tokio::time::timeout(write_timeout, write_half.write_all(&msg.data)).await;
-        // Always decrement queued write counter once the write attempt completes (A3)
-        self.invoke_num.fetch_sub(1, Ordering::AcqRel);
+        *self.last_activity.lock() = Instant::now();
 
-        match res {
-            Ok(Ok(())) => Ok(()),
+        match optional_timeout(write_timeout, write_half.write_all(&msg.data)).await {
+            Ok(Ok(())) => {
+                if msg.oneway {
+                    self.dec_invoke_num();
+                } else {
+                    conn_sent.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(())
+            }
             Ok(Err(e)) => {
                 error!("Write error to {}: {}", self.address, e);
+                self.requeue_failed_message(msg);
                 Err(TarsError::Transport(e))
             }
             Err(_) => {
                 error!("Write timeout to {}", self.address);
+                self.requeue_failed_message(msg);
                 Err(TarsError::Timeout(write_timeout.as_millis() as u64))
             }
         }
     }
 
-    /// Handle read/write on established connection
-    async fn handle_connection<R, W>(
-        &self,
+    /// Compute the next idle sleep duration, or `None` when `idle_timeout` is zero (disabled).
+    fn next_idle_wait(&self) -> Option<Duration> {
+        if self.config.idle_timeout.is_zero() {
+            return None;
+        }
+        let elapsed = self.last_activity.lock().elapsed();
+        if elapsed >= self.config.idle_timeout {
+            // Avoid busy-looping while an in-flight RPC keeps the connection alive
+            Some(self.config.idle_timeout.min(Duration::from_millis(100)).max(Duration::from_millis(10)))
+        } else {
+            Some(self.config.idle_timeout - elapsed)
+        }
+    }
+
+    /// Handle read/write on an established TCP or TLS connection.
+    async fn handle_stream_connection<R, W>(
+        self: &Arc<Self>,
         mut read_half: R,
         mut write_half: W,
         send_rx: &mut mpsc::Receiver<SendMessage>,
         pending_msg: &mut Option<SendMessage>,
-    ) -> Result<DisconnectReason>
+    ) -> (i32, Result<DisconnectReason>)
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send,
     {
-        // Spawn read task with zero-copy BytesMut framing (P4)
-        let protocol = Arc::clone(&self.protocol);
+        let client_for_read = Arc::clone(self);
+        let conn_sent = Arc::new(AtomicI32::new(0));
+        let conn_sent_for_read = Arc::clone(&conn_sent);
         let read_timeout = self.config.read_timeout;
 
         let mut read_handle = tokio::spawn(async move {
             let mut accumulated = BytesMut::with_capacity(8192);
 
             loop {
-                match tokio::time::timeout(read_timeout, read_half.read_buf(&mut accumulated)).await {
+                match optional_timeout(read_timeout, read_half.read_buf(&mut accumulated)).await {
                     Ok(Ok(0)) => {
                         debug!("Connection closed by peer");
                         return Err(TarsError::ConnectionClosed);
                     }
                     Ok(Ok(_n)) => {
+                        *client_for_read.last_activity.lock() = Instant::now();
                         loop {
-                            let (pkg_len, status) = protocol.parse_package(&accumulated);
+                            let (pkg_len, status) =
+                                client_for_read.protocol.parse_package(&accumulated);
                             match status {
                                 PackageStatus::Full => {
                                     let pkg = accumulated.split_to(pkg_len).to_vec();
-                                    protocol.recv(pkg);
+                                    // Decrement invoke_num on PackageFull (matching tarsclient.go:248)
+                                    saturating_dec(&conn_sent_for_read, 1);
+                                    client_for_read.dec_invoke_num();
+                                    client_for_read.protocol.recv(pkg);
                                 }
                                 PackageStatus::Less => break,
                                 PackageStatus::Error => {
@@ -338,19 +716,43 @@ impl TarsClient {
             }
         });
 
-        // Flush any message that woke us from idle
-        if let Some(msg) = pending_msg.take() {
-            if let Err(e) = self.write_message(&mut write_half, msg).await {
+        // 1. Flush send_fail_queue first (matching tarsclient.go:166)
+        let fail_msg = self.send_fail_queue.lock().take();
+        if let Some(msg) = fail_msg {
+            if let Err(e) = self
+                .write_stream_message(&mut write_half, msg, &conn_sent)
+                .await
+            {
                 read_handle.abort();
-                return Err(e);
+                let lost = self.release_conn_sent(&conn_sent);
+                return (lost, Err(e));
             }
         }
 
-        // Write loop: monitors close_notify (A5), read_handle death (A4), send_rx, and idle timeout (A3)
+        // 2. Flush any message that woke us from idle
+        if let Some(msg) = pending_msg.take() {
+            if let Err(e) = self
+                .write_stream_message(&mut write_half, msg, &conn_sent)
+                .await
+            {
+                read_handle.abort();
+                let lost = self.release_conn_sent(&conn_sent);
+                return (lost, Err(e));
+            }
+        }
+
+        // 3. Main write & lifecycle loop
         let result = loop {
             if self.closed.load(Ordering::Acquire) {
                 break Ok(DisconnectReason::Closed);
             }
+
+            let idle_fut = async {
+                match self.next_idle_wait() {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
 
             tokio::select! {
                 _ = self.close_notify.notified() => {
@@ -366,15 +768,17 @@ impl TarsClient {
                 maybe_msg = send_rx.recv() => {
                     match maybe_msg {
                         Some(msg) => {
-                            if let Err(e) = self.write_message(&mut write_half, msg).await {
+                            if let Err(e) = self.write_stream_message(&mut write_half, msg, &conn_sent).await {
                                 break Err(e);
                             }
                         }
                         None => break Ok(DisconnectReason::Closed),
                     }
                 }
-                _ = tokio::time::sleep(self.config.idle_timeout) => {
-                    if self.invoke_num.load(Ordering::Acquire) == 0 {
+                _ = idle_fut => {
+                    if self.invoke_num.load(Ordering::Acquire) <= 0
+                        && self.last_activity.lock().elapsed() >= self.config.idle_timeout
+                    {
                         debug!("Connection to {} idle, closing until next request", self.address);
                         break Ok(DisconnectReason::Idle);
                     }
@@ -383,7 +787,177 @@ impl TarsClient {
         };
 
         read_handle.abort();
-        result
+        let lost = if result.is_err() || matches!(result, Ok(DisconnectReason::Closed)) {
+            self.release_conn_sent(&conn_sent)
+        } else {
+            0
+        };
+        (lost, result)
+    }
+
+    /// Write a single message on a connected UDP socket.
+    async fn write_udp_message(
+        &self,
+        sock: &UdpSocket,
+        msg: SendMessage,
+        conn_sent: &AtomicI32,
+    ) -> Result<()> {
+        let write_timeout = self.config.write_timeout;
+        *self.last_activity.lock() = Instant::now();
+        match optional_timeout(write_timeout, sock.send(&msg.data)).await {
+            Ok(Ok(_)) => {
+                if msg.oneway {
+                    self.dec_invoke_num();
+                } else {
+                    conn_sent.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                error!("UDP write error to {}: {}", self.address, e);
+                self.requeue_failed_message(msg);
+                Err(TarsError::Transport(e))
+            }
+            Err(_) => {
+                error!("UDP write timeout to {}", self.address);
+                self.requeue_failed_message(msg);
+                Err(TarsError::Timeout(write_timeout.as_millis() as u64))
+            }
+        }
+    }
+
+    /// Handle read/write on a connected UDP socket.
+    async fn handle_udp_connection(
+        self: &Arc<Self>,
+        socket: UdpSocket,
+        send_rx: &mut mpsc::Receiver<SendMessage>,
+        pending_msg: &mut Option<SendMessage>,
+    ) -> (i32, Result<DisconnectReason>) {
+        let socket = Arc::new(socket);
+        let read_socket = Arc::clone(&socket);
+        let client_for_read = Arc::clone(self);
+        let conn_sent = Arc::new(AtomicI32::new(0));
+        let conn_sent_for_read = Arc::clone(&conn_sent);
+        let read_timeout = self.config.read_timeout;
+
+        let mut read_handle = tokio::spawn(async move {
+            let mut buf = vec![0u8; UDP_BUF_SIZE];
+            loop {
+                match optional_timeout(read_timeout, read_socket.recv(&mut buf)).await {
+                    Ok(Ok(n)) => {
+                        if n == 0 {
+                            continue;
+                        }
+                        *client_for_read.last_activity.lock() = Instant::now();
+                        let datagram = &buf[..n];
+                        let (pkg_len, status) = client_for_read.protocol.parse_package(datagram);
+                        match status {
+                            PackageStatus::Full => {
+                                let pkg = datagram[..pkg_len].to_vec();
+                                saturating_dec(&conn_sent_for_read, 1);
+                                client_for_read.dec_invoke_num();
+                                client_for_read.protocol.recv(pkg);
+                            }
+                            PackageStatus::Less => {
+                                debug!("Incomplete UDP datagram ({} bytes), ignoring", n);
+                            }
+                            PackageStatus::Error => {
+                                error!("UDP package parse error");
+                                return Err(TarsError::Protocol("package parse error".into()));
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        error!("UDP read error: {}", e);
+                        return Err(TarsError::Transport(e));
+                    }
+                    Err(_) => {
+                        // Read poll timeout - keep waiting
+                        continue;
+                    }
+                }
+            }
+        });
+
+        // 1. Flush send_fail_queue first
+        let fail_msg = self.send_fail_queue.lock().take();
+        if let Some(msg) = fail_msg {
+            if let Err(e) = self.write_udp_message(&socket, msg, &conn_sent).await {
+                read_handle.abort();
+                let lost = self.release_conn_sent(&conn_sent);
+                return (lost, Err(e));
+            }
+        }
+
+        // 2. Flush any message that woke us from idle
+        if let Some(msg) = pending_msg.take() {
+            if let Err(e) = self.write_udp_message(&socket, msg, &conn_sent).await {
+                read_handle.abort();
+                let lost = self.release_conn_sent(&conn_sent);
+                return (lost, Err(e));
+            }
+        }
+
+        // 3. Main UDP write & lifecycle loop
+        let result = loop {
+            if self.closed.load(Ordering::Acquire) {
+                break Ok(DisconnectReason::Closed);
+            }
+
+            let idle_fut = async {
+                match self.next_idle_wait() {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                _ = self.close_notify.notified() => {
+                    break Ok(DisconnectReason::Closed);
+                }
+                read_res = &mut read_handle => {
+                    match read_res {
+                        Ok(Err(e)) => break Err(e),
+                        Ok(Ok(())) => break Err(TarsError::ConnectionClosed),
+                        Err(e) => break Err(TarsError::Transport(std::io::Error::other(format!("UDP read task panicked: {}", e)))),
+                    }
+                }
+                maybe_msg = send_rx.recv() => {
+                    match maybe_msg {
+                        Some(msg) => {
+                            if let Err(e) = self.write_udp_message(&socket, msg, &conn_sent).await {
+                                break Err(e);
+                            }
+                        }
+                        None => break Ok(DisconnectReason::Closed),
+                    }
+                }
+                _ = idle_fut => {
+                    if self.invoke_num.load(Ordering::Acquire) <= 0
+                        && self.last_activity.lock().elapsed() >= self.config.idle_timeout
+                    {
+                        debug!("UDP client to {} idle, closing until next request", self.address);
+                        break Ok(DisconnectReason::Idle);
+                    }
+                }
+            }
+        };
+
+        read_handle.abort();
+        let lost = if result.is_err() || matches!(result, Ok(DisconnectReason::Closed)) {
+            self.release_conn_sent(&conn_sent)
+        } else {
+            0
+        };
+        (lost, result)
+    }
+
+    fn release_conn_sent(&self, conn_sent: &AtomicI32) -> i32 {
+        let remaining = conn_sent.swap(0, Ordering::AcqRel);
+        if remaining > 0 {
+            self.dec_invoke_num_by(remaining);
+        }
+        remaining
     }
 }
 
@@ -412,9 +986,7 @@ mod tests {
             }
         }
 
-        fn recv(&self, _pkg: Vec<u8>) {
-            // Mock implementation
-        }
+        fn recv(&self, _pkg: Vec<u8>) {}
     }
 
     #[tokio::test]
