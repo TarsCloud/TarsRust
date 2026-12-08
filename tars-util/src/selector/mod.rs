@@ -14,12 +14,14 @@ mod random;
 mod modhash;
 mod consistenthash;
 mod weight;
+pub mod hash_func;
 
 pub use roundrobin::RoundRobin;
 pub use random::Random;
 pub use modhash::ModHash;
 pub use consistenthash::{ConsistentHash, ConsistentHashAlg};
 pub use weight::build_static_weight_list;
+pub use hash_func::{hash, hash_new, hash_string, magic_string_hash};
 
 use tars_core::Result;
 use tars_protocol::Endpoint;

@@ -1,10 +1,19 @@
 //! # Utility Module
 //!
-//! Common utilities used across the framework.
+//! Common utilities used across the framework: configuration structs & `.conf` parser,
+//! request-id generator, concurrent `Set`, `.tarsdat` `AppCache`, `TarsTrace`, and byte helpers.
 
+pub mod appcache;
+pub mod conf;
 mod config;
+pub mod set;
+pub mod trace;
 
+pub use appcache::{AppCache, ObjCache};
+pub use conf::{get_local_ip, parse_go_bool, parse_log_num, parse_log_size_mb, parse_str_bool, Conf};
 pub use config::*;
+pub use set::Set;
+pub use trace::{NeedParam, RandomIdGenerator, SpanContext, SpanType, Trace};
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -57,5 +66,4 @@ mod tests {
         let back = int8_slice_to_bytes(&int8s);
         assert_eq!(bytes, back);
     }
-
 }
