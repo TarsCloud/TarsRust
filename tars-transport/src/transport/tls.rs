@@ -88,6 +88,8 @@ pub fn create_client_config_with_native_roots() -> Result<ClientConfig> {
 /// Create a client TLS configuration that skips certificate verification
 ///
 /// **WARNING**: This is insecure and should only be used for testing!
+/// Enabled only in test builds or when the `insecure-tls` crate feature is enabled.
+#[cfg(any(test, feature = "insecure-tls"))]
 pub fn create_insecure_client_config() -> Result<ClientConfig> {
     let config = ClientConfig::builder()
         .dangerous()
@@ -197,19 +199,51 @@ pub fn create_tls_acceptor(config: Arc<ServerConfig>) -> TlsAcceptor {
     TlsAcceptor::from(config)
 }
 
-/// Parse server name from address string
+/// Parse server name from address string (supports IPv4, IPv6 "[::1]:443"/"::1", and DNS hostnames)
 pub fn parse_server_name(addr: &str) -> Result<ServerName<'static>> {
-    // Extract host from "host:port" format
-    let host = addr.split(':').next().unwrap_or(addr);
+    let trimmed = addr.trim();
+
+    // 1. Direct SocketAddr (handles "127.0.0.1:443" and "[::1]:443")
+    if let Ok(sock_addr) = trimmed.parse::<std::net::SocketAddr>() {
+        return Ok(ServerName::IpAddress(sock_addr.ip().into()));
+    }
+
+    // 2. Direct IP address without port (handles "127.0.0.1" and "::1")
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+
+    // 3. Bracketed host without/with port (e.g., "[::1]" or "[host]:port")
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            &rest[..end]
+        } else {
+            rest
+        }
+    } else if let Some((h, port_part)) = trimmed.rsplit_once(':') {
+        if port_part.chars().all(|c| c.is_ascii_digit()) && !port_part.is_empty() {
+            h
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
 
     ServerName::try_from(host.to_string())
         .map_err(|e| TarsError::Config(format!("Invalid server name '{}': {}", host, e)))
 }
 
 /// Certificate verifier that accepts any certificate (for testing only)
+#[cfg(any(test, feature = "insecure-tls"))]
 #[derive(Debug)]
 struct NoVerifier;
 
+#[cfg(any(test, feature = "insecure-tls"))]
 impl rustls::client::danger::ServerCertVerifier for NoVerifier {
     fn verify_server_cert(
         &self,
@@ -267,6 +301,15 @@ mod tests {
 
         let name = parse_server_name("localhost").unwrap();
         assert!(matches!(name, ServerName::DnsName(_)));
+
+        let name = parse_server_name("[::1]:443").unwrap();
+        assert!(matches!(name, ServerName::IpAddress(_)));
+
+        let name = parse_server_name("::1").unwrap();
+        assert!(matches!(name, ServerName::IpAddress(_)));
+
+        let name = parse_server_name("127.0.0.1:443").unwrap();
+        assert!(matches!(name, ServerName::IpAddress(_)));
     }
 
     #[test]

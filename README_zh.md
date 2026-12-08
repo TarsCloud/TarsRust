@@ -319,16 +319,19 @@ let ep = Endpoint::from_string("tcp -h 127.0.0.1 -p 10000 -t 3000");
 ```rust
 use tars::consts;
 
-// 协议版本
+// 协议版本（与官方 BaseF.tars 对齐）
 const TARS_VERSION: i16 = consts::TARS_VERSION;    // 1
-const TUP_VERSION: i16 = consts::TUP_VERSION;      // 2
-const JSON_VERSION: i16 = consts::JSON_VERSION;    // 3
+const TUP_VERSION: i16 = consts::TUP_VERSION;      // 3
+const XML_VERSION: i16 = consts::XML_VERSION;      // 4
+const JSON_VERSION: i16 = consts::JSON_VERSION;    // 5
 
-// 返回码
-const SUCCESS: i32 = consts::TARS_SERVER_SUCCESS;           // 0 成功
-const DECODE_ERR: i32 = consts::TARS_SERVER_DECODE_ERR;     // -1 解码错误
-const QUEUE_TIMEOUT: i32 = consts::TARS_SERVER_QUEUE_TIMEOUT; // -2 队列超时
-const INVOKE_TIMEOUT: i32 = consts::TARS_INVOKE_TIMEOUT;    // -3 调用超时
+// 返回码（与官方 BaseF.tars 对齐）
+const SUCCESS: i32 = consts::TARS_SERVER_SUCCESS;             // 0 成功
+const DECODE_ERR: i32 = consts::TARS_SERVER_DECODE_ERR;       // -1 解码错误
+const NO_FUNC_ERR: i32 = consts::TARS_SERVER_NO_FUNC_ERR;     // -3 无此函数
+const QUEUE_TIMEOUT: i32 = consts::TARS_SERVER_QUEUE_TIMEOUT; // -6 队列超时
+const INVOKE_TIMEOUT: i32 = consts::TARS_INVOKE_TIMEOUT;      // -7 调用超时
+const OVERLOAD: i32 = consts::TARS_SERVER_OVERLOAD;           // -9 服务端过载
 
 // 默认超时（毫秒）
 const ASYNC_TIMEOUT: u64 = consts::DEFAULT_ASYNC_TIMEOUT;   // 3000

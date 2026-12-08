@@ -1,11 +1,12 @@
 //! Tars client transport implementation
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use bytes::BytesMut;
 use tokio::net::TcpStream;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use parking_lot::Mutex;
 use tracing::{debug, error, warn, info};
 use tokio_rustls::TlsConnector;
@@ -15,9 +16,19 @@ use tars_core::{Result, TarsError};
 use super::{TarsClientConfig, ClientProtocol};
 use super::tls::parse_server_name;
 
+/// Initial and maximum reconnect backoff durations
+const INITIAL_RECONNECT_BACKOFF_MS: u64 = 50;
+const MAX_RECONNECT_BACKOFF_MS: u64 = 2000;
+
 /// Message to be sent
 struct SendMessage {
     data: Vec<u8>,
+}
+
+/// Reason why an active connection loop ended
+enum DisconnectReason {
+    Closed,
+    Idle,
 }
 
 /// Tars client for managing connection to a remote endpoint
@@ -32,10 +43,14 @@ pub struct TarsClient {
     send_tx: mpsc::Sender<SendMessage>,
     /// Close flag
     closed: AtomicBool,
-    /// Number of pending requests
+    /// Number of queued/in-flight writes
     invoke_num: AtomicI32,
     /// Last activity time
     last_activity: Mutex<Instant>,
+    /// Immediate shutdown notifier
+    close_notify: Arc<Notify>,
+    /// Reconnect wake-up notifier
+    wake_notify: Arc<Notify>,
 }
 
 impl TarsClient {
@@ -55,12 +70,15 @@ impl TarsClient {
             closed: AtomicBool::new(false),
             invoke_num: AtomicI32::new(0),
             last_activity: Mutex::new(Instant::now()),
+            close_notify: Arc::new(Notify::new()),
+            wake_notify: Arc::new(Notify::new()),
         });
 
-        // Start background connection task
-        let client_clone = Arc::clone(&client);
+        // Hold a Weak reference in the background task so dropping all external Arc<TarsClient>
+        // handles triggers Drop -> close() immediately without an Arc reference cycle (A5).
+        let weak_client = Arc::downgrade(&client);
         tokio::spawn(async move {
-            client_clone.connection_loop(send_rx).await;
+            Self::connection_loop(weak_client, send_rx).await;
         });
 
         client
@@ -68,92 +86,150 @@ impl TarsClient {
 
     /// Send data to the remote endpoint
     pub async fn send(&self, data: Vec<u8>) -> Result<()> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::Acquire) {
             return Err(TarsError::ConnectionClosed);
         }
 
-        self.invoke_num.fetch_add(1, Ordering::SeqCst);
+        self.invoke_num.fetch_add(1, Ordering::AcqRel);
         *self.last_activity.lock() = Instant::now();
 
-        self.send_tx
-            .send(SendMessage { data })
-            .await
-            .map_err(|_| TarsError::ConnectionClosed)?;
+        if self.send_tx.send(SendMessage { data }).await.is_err() {
+            self.invoke_num.fetch_sub(1, Ordering::AcqRel);
+            return Err(TarsError::ConnectionClosed);
+        }
 
+        // Wake the loop if it is backing off so a newly recovered server responds promptly
+        self.wake_notify.notify_one();
         Ok(())
     }
 
     /// Check if client is closed
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::SeqCst)
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Get pending invoke count
     pub fn invoke_count(&self) -> i32 {
-        self.invoke_num.load(Ordering::SeqCst)
+        self.invoke_num.load(Ordering::Relaxed)
     }
 
-    /// Close the client
+    /// Close the client immediately
     pub fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            self.close_notify.notify_waiters();
+            self.protocol.on_disconnect();
+        }
     }
 
-    /// Reconnect to the server
+    /// Request immediate reconnection if currently backing off
     pub async fn reconnect(&self) -> Result<()> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::Acquire) {
             return Err(TarsError::ConnectionClosed);
         }
-        // Reconnection is handled by the connection loop
+        self.wake_notify.notify_one();
         Ok(())
     }
 
-    /// Main connection loop
-    async fn connection_loop(self: Arc<Self>, mut send_rx: mpsc::Receiver<SendMessage>) {
-        let mut retry_count = 0;
-        let max_retries = 3;
+    /// Main connection loop with unbounded self-healing reconnect & exponential backoff (A1)
+    async fn connection_loop(weak: Weak<Self>, mut send_rx: mpsc::Receiver<SendMessage>) {
+        let mut backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
+        let mut pending_msg: Option<SendMessage> = None;
 
         loop {
-            if self.closed.load(Ordering::SeqCst) {
+            let Some(client) = weak.upgrade() else {
+                break;
+            };
+            if client.closed.load(Ordering::Acquire) {
                 break;
             }
 
-            match self.connect_and_handle(&mut send_rx).await {
-                Ok(_) => {
-                    retry_count = 0;
+            let close_notify = Arc::clone(&client.close_notify);
+            let wake_notify = Arc::clone(&client.wake_notify);
+
+            let connect_res = client
+                .connect_and_handle(&mut send_rx, &mut pending_msg)
+                .await;
+
+            match connect_res {
+                Ok(DisconnectReason::Closed) => {
+                    break;
+                }
+                Ok(DisconnectReason::Idle) => {
+                    // Connection was intentionally closed due to idleness; wait until a new
+                    // message arrives before dialing again (A3).
+                    backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
+                    drop(client);
+
+                    let next_msg = tokio::select! {
+                        _ = close_notify.notified() => None,
+                        msg = send_rx.recv() => msg,
+                    };
+                    match next_msg {
+                        Some(m) => {
+                            pending_msg = Some(m);
+                        }
+                        None => break,
+                    }
                 }
                 Err(e) => {
-                    warn!("Connection error: {}, retrying...", e);
-                    retry_count += 1;
-                    if retry_count > max_retries {
-                        error!("Max retries exceeded, closing connection");
-                        break;
+                    warn!("Connection error to {}: {}, will reconnect", client.address, e);
+                    client.protocol.on_disconnect();
+
+                    let delay = Duration::from_millis(backoff_ms);
+                    backoff_ms = (backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+                    let min_guard = Instant::now();
+                    drop(client);
+
+                    tokio::select! {
+                        _ = close_notify.notified() => break,
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = wake_notify.notified() => {
+                            // Avoid busy-spinning if send() fires continuously while server is down
+                            let elapsed = min_guard.elapsed();
+                            let min_wait = Duration::from_millis(INITIAL_RECONNECT_BACKOFF_MS);
+                            if elapsed < min_wait {
+                                tokio::time::sleep(min_wait - elapsed).await;
+                            }
+                        }
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(100 * retry_count as u64)).await;
                 }
             }
         }
 
-        self.closed.store(true, Ordering::SeqCst);
+        if let Some(client) = weak.upgrade() {
+            client.closed.store(true, Ordering::Release);
+            client.protocol.on_disconnect();
+        }
     }
 
     /// Connect and handle communication
-    async fn connect_and_handle(&self, send_rx: &mut mpsc::Receiver<SendMessage>) -> Result<()> {
-        // Connect with timeout
-        let tcp_stream = tokio::time::timeout(
+    async fn connect_and_handle(
+        &self,
+        send_rx: &mut mpsc::Receiver<SendMessage>,
+        pending_msg: &mut Option<SendMessage>,
+    ) -> Result<DisconnectReason> {
+        // Connect with timeout, abortable on close()
+        let connect_fut = tokio::time::timeout(
             self.config.dial_timeout,
             TcpStream::connect(&self.address),
-        )
-        .await
-        .map_err(|_| TarsError::Timeout(self.config.dial_timeout.as_millis() as u64))?
-        .map_err(TarsError::Transport)?;
+        );
+        let tcp_stream = tokio::select! {
+            _ = self.close_notify.notified() => return Ok(DisconnectReason::Closed),
+            res = connect_fut => {
+                res.map_err(|_| TarsError::Timeout(self.config.dial_timeout.as_millis() as u64))?
+                    .map_err(TarsError::Transport)?
+            }
+        };
 
         // Set TCP options
         tcp_stream.set_nodelay(true)?;
 
         // Check if TLS is enabled
         if self.config.is_ssl() {
-            // TLS connection
-            let tls_config = self.config.tls_config.as_ref()
+            let tls_config = self
+                .config
+                .tls_config
+                .as_ref()
                 .ok_or_else(|| TarsError::Config("TLS config not set for SSL connection".into()))?;
 
             let server_name = parse_server_name(&self.address)?;
@@ -161,22 +237,51 @@ impl TarsClient {
 
             info!("Establishing TLS connection to {}", self.address);
 
-            let tls_stream = tokio::time::timeout(
+            let tls_fut = tokio::time::timeout(
                 self.config.dial_timeout,
                 connector.connect(server_name, tcp_stream),
-            )
-            .await
-            .map_err(|_| TarsError::Timeout(self.config.dial_timeout.as_millis() as u64))?
-            .map_err(|e| TarsError::Config(format!("TLS handshake failed: {}", e)))?;
+            );
+            let tls_stream = tokio::select! {
+                _ = self.close_notify.notified() => return Ok(DisconnectReason::Closed),
+                res = tls_fut => {
+                    res.map_err(|_| TarsError::Timeout(self.config.dial_timeout.as_millis() as u64))?
+                        .map_err(|e| TarsError::Config(format!("TLS handshake failed: {}", e)))?
+                }
+            };
 
             info!("TLS connection established to {}", self.address);
 
             let (read_half, write_half) = tokio::io::split(tls_stream);
-            self.handle_connection(read_half, write_half, send_rx).await
+            self.handle_connection(read_half, write_half, send_rx, pending_msg)
+                .await
         } else {
-            // Plain TCP connection
             let (read_half, write_half) = tcp_stream.into_split();
-            self.handle_connection(read_half, write_half, send_rx).await
+            self.handle_connection(read_half, write_half, send_rx, pending_msg)
+                .await
+        }
+    }
+
+    /// Write a single message with timeout and always release `invoke_num`
+    async fn write_message<W: AsyncWrite + Unpin>(
+        &self,
+        write_half: &mut W,
+        msg: SendMessage,
+    ) -> Result<()> {
+        let write_timeout = self.config.write_timeout;
+        let res = tokio::time::timeout(write_timeout, write_half.write_all(&msg.data)).await;
+        // Always decrement queued write counter once the write attempt completes (A3)
+        self.invoke_num.fetch_sub(1, Ordering::AcqRel);
+
+        match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                error!("Write error to {}: {}", self.address, e);
+                Err(TarsError::Transport(e))
+            }
+            Err(_) => {
+                error!("Write timeout to {}", self.address);
+                Err(TarsError::Timeout(write_timeout.as_millis() as u64))
+            }
         }
     }
 
@@ -186,34 +291,31 @@ impl TarsClient {
         mut read_half: R,
         mut write_half: W,
         send_rx: &mut mpsc::Receiver<SendMessage>,
-    ) -> Result<()>
+        pending_msg: &mut Option<SendMessage>,
+    ) -> Result<DisconnectReason>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send,
     {
-        // Spawn read task
+        // Spawn read task with zero-copy BytesMut framing (P4)
         let protocol = Arc::clone(&self.protocol);
         let read_timeout = self.config.read_timeout;
 
-        let read_handle = tokio::spawn(async move {
-            let mut buffer = vec![0u8; 4096];
-            let mut accumulated = Vec::new();
+        let mut read_handle = tokio::spawn(async move {
+            let mut accumulated = BytesMut::with_capacity(8192);
 
             loop {
-                match tokio::time::timeout(read_timeout, read_half.read(&mut buffer)).await {
+                match tokio::time::timeout(read_timeout, read_half.read_buf(&mut accumulated)).await {
                     Ok(Ok(0)) => {
                         debug!("Connection closed by peer");
-                        break;
+                        return Err(TarsError::ConnectionClosed);
                     }
-                    Ok(Ok(n)) => {
-                        accumulated.extend_from_slice(&buffer[..n]);
-
-                        // Parse complete packages
+                    Ok(Ok(_n)) => {
                         loop {
                             let (pkg_len, status) = protocol.parse_package(&accumulated);
                             match status {
                                 PackageStatus::Full => {
-                                    let pkg = accumulated.drain(..pkg_len).collect();
+                                    let pkg = accumulated.split_to(pkg_len).to_vec();
                                     protocol.recv(pkg);
                                 }
                                 PackageStatus::Less => break,
@@ -229,57 +331,65 @@ impl TarsClient {
                         return Err(TarsError::Transport(e));
                     }
                     Err(_) => {
-                        // Timeout - check idle
+                        // Read poll timeout - keep waiting
                         continue;
                     }
                 }
             }
-            Ok(())
         });
 
-        // Write loop
-        let write_timeout = self.config.write_timeout;
-        loop {
-            if self.closed.load(Ordering::SeqCst) {
-                break;
-            }
-
-            tokio::select! {
-                Some(msg) = send_rx.recv() => {
-                    match tokio::time::timeout(write_timeout, write_half.write_all(&msg.data)).await {
-                        Ok(Ok(_)) => {
-                            // Success
-                        }
-                        Ok(Err(e)) => {
-                            error!("Write error: {}", e);
-                            self.invoke_num.fetch_sub(1, Ordering::SeqCst);
-                            return Err(TarsError::Transport(e));
-                        }
-                        Err(_) => {
-                            error!("Write timeout");
-                            self.invoke_num.fetch_sub(1, Ordering::SeqCst);
-                            return Err(TarsError::Timeout(write_timeout.as_millis() as u64));
-                        }
-                    }
-                }
-                _ = tokio::time::sleep(self.config.idle_timeout) => {
-                    if self.invoke_num.load(Ordering::SeqCst) == 0 {
-                        debug!("Connection idle, closing");
-                        break;
-                    }
-                }
+        // Flush any message that woke us from idle
+        if let Some(msg) = pending_msg.take() {
+            if let Err(e) = self.write_message(&mut write_half, msg).await {
+                read_handle.abort();
+                return Err(e);
             }
         }
 
-        // Clean up
+        // Write loop: monitors close_notify (A5), read_handle death (A4), send_rx, and idle timeout (A3)
+        let result = loop {
+            if self.closed.load(Ordering::Acquire) {
+                break Ok(DisconnectReason::Closed);
+            }
+
+            tokio::select! {
+                _ = self.close_notify.notified() => {
+                    break Ok(DisconnectReason::Closed);
+                }
+                read_res = &mut read_handle => {
+                    match read_res {
+                        Ok(Err(e)) => break Err(e),
+                        Ok(Ok(())) => break Err(TarsError::ConnectionClosed),
+                        Err(e) => break Err(TarsError::Transport(std::io::Error::other(format!("read task panicked: {}", e)))),
+                    }
+                }
+                maybe_msg = send_rx.recv() => {
+                    match maybe_msg {
+                        Some(msg) => {
+                            if let Err(e) = self.write_message(&mut write_half, msg).await {
+                                break Err(e);
+                            }
+                        }
+                        None => break Ok(DisconnectReason::Closed),
+                    }
+                }
+                _ = tokio::time::sleep(self.config.idle_timeout) => {
+                    if self.invoke_num.load(Ordering::Acquire) == 0 {
+                        debug!("Connection to {} idle, closing until next request", self.address);
+                        break Ok(DisconnectReason::Idle);
+                    }
+                }
+            }
+        };
+
         read_handle.abort();
-        Ok(())
+        result
     }
 }
 
 impl Drop for TarsClient {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::SeqCst);
+        self.close();
     }
 }
 

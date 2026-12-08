@@ -5,12 +5,20 @@ use byteorder::{BigEndian, ReadBytesExt};
 use crate::{Result, TarsError};
 use super::types::{TarsType, Head};
 
+/// Maximum allowed nesting depth when skipping unknown fields/structs
+pub const MAX_SKIP_DEPTH: usize = 64;
+
 /// Reader for reading Tars encoded data
 pub struct Reader<'a> {
     /// Reference to the original data
     data: &'a [u8],
     /// Cursor for reading
     cursor: Cursor<&'a [u8]>,
+}
+
+#[inline]
+fn codec_eof(err: std::io::Error) -> TarsError {
+    TarsError::Codec(format!("unexpected EOF: {}", err))
 }
 
 impl<'a> Reader<'a> {
@@ -29,12 +37,64 @@ impl<'a> Reader<'a> {
 
     /// Get remaining bytes
     pub fn remaining(&self) -> usize {
-        self.data.len() - self.position()
+        self.data.len().saturating_sub(self.position())
     }
 
     /// Check if has more data
     pub fn has_more(&self) -> bool {
         self.remaining() > 0
+    }
+
+    /// Validate a signed 32-bit length against negative values and remaining bytes.
+    ///
+    /// `min_bytes_per_elem` is the minimum wire size of each element (1 for bytes/list items, 2 for map entries).
+    pub fn check_len(&self, len: i32, min_bytes_per_elem: usize) -> Result<usize> {
+        if len < 0 {
+            return Err(TarsError::Codec(format!("negative length: {}", len)));
+        }
+        let len_usize = len as usize;
+        let required = len_usize
+            .checked_mul(min_bytes_per_elem)
+            .ok_or_else(|| TarsError::Codec(format!("length overflow: {}", len)))?;
+        if required > self.remaining() {
+            return Err(TarsError::Codec(format!(
+                "length {} exceeds remaining {} bytes",
+                len,
+                self.remaining()
+            )));
+        }
+        Ok(len_usize)
+    }
+
+    /// Validate an unsigned 32-bit byte length against remaining bytes.
+    fn check_byte_len_u32(&self, len: u32) -> Result<usize> {
+        let len_usize = len as usize;
+        if len_usize > self.remaining() {
+            return Err(TarsError::Codec(format!(
+                "length {} exceeds remaining {} bytes",
+                len,
+                self.remaining()
+            )));
+        }
+        Ok(len_usize)
+    }
+
+    /// Advance cursor by `len` bytes after checking bounds.
+    fn advance(&mut self, len: usize) -> Result<()> {
+        if len > self.remaining() {
+            return Err(TarsError::Codec(format!(
+                "skip length {} exceeds remaining {} bytes",
+                len,
+                self.remaining()
+            )));
+        }
+        let new_pos = self
+            .cursor
+            .position()
+            .checked_add(len as u64)
+            .ok_or_else(|| TarsError::Codec("cursor position overflow".into()))?;
+        self.cursor.set_position(new_pos);
+        Ok(())
     }
 
     /// Peek the next head without consuming
@@ -50,13 +110,17 @@ impl<'a> Reader<'a> {
     /// - High nibble (bits 4-7): tag (0-14, or 15 for extended tag)
     /// - Low nibble (bits 0-3): type
     fn read_head_from_cursor(cursor: &mut Cursor<&[u8]>) -> Result<Head> {
-        let byte = cursor.read_u8().map_err(|_| TarsError::Codec("unexpected EOF reading head".into()))?;
-        let ty = TarsType::try_from(byte & 0x0F)?;  // Low nibble is type
-        let mut tag = (byte >> 4) & 0x0F;           // High nibble is tag
+        let byte = cursor
+            .read_u8()
+            .map_err(|_| TarsError::Codec("unexpected EOF reading head".into()))?;
+        let ty = TarsType::try_from(byte & 0x0F)?; // Low nibble is type
+        let mut tag = (byte >> 4) & 0x0F; // High nibble is tag
 
         if tag == 0x0F {
             // Extended tag: next byte is the actual tag value
-            tag = cursor.read_u8().map_err(|_| TarsError::Codec("unexpected EOF reading extended tag".into()))?;
+            tag = cursor
+                .read_u8()
+                .map_err(|_| TarsError::Codec("unexpected EOF reading extended tag".into()))?;
         }
 
         Ok(Head::new(ty, tag))
@@ -84,70 +148,105 @@ impl<'a> Reader<'a> {
 
             // Skip this field
             self.read_head()?;
-            self.skip_field(&head)?;
+            self.skip_field_depth(&head, 0)?;
         }
         Ok(None)
     }
 
-    /// Skip a field based on its type
-    fn skip_field(&mut self, head: &Head) -> Result<()> {
+    /// Skip a field based on its type with recursion depth bound
+    fn skip_field_depth(&mut self, head: &Head, depth: usize) -> Result<()> {
+        if depth >= MAX_SKIP_DEPTH {
+            return Err(TarsError::Codec(format!(
+                "maximum nesting depth ({}) exceeded",
+                MAX_SKIP_DEPTH
+            )));
+        }
+
         match head.ty {
-            TarsType::Byte => { self.cursor.read_u8()?; }
-            TarsType::Short => { self.cursor.read_i16::<BigEndian>()?; }
-            TarsType::Int => { self.cursor.read_i32::<BigEndian>()?; }
-            TarsType::Long => { self.cursor.read_i64::<BigEndian>()?; }
-            TarsType::Float => { self.cursor.read_f32::<BigEndian>()?; }
-            TarsType::Double => { self.cursor.read_f64::<BigEndian>()?; }
+            TarsType::Byte => {
+                self.cursor.read_u8().map_err(codec_eof)?;
+            }
+            TarsType::Short => {
+                self.cursor.read_i16::<BigEndian>().map_err(codec_eof)?;
+            }
+            TarsType::Int => {
+                self.cursor.read_i32::<BigEndian>().map_err(codec_eof)?;
+            }
+            TarsType::Long => {
+                self.cursor.read_i64::<BigEndian>().map_err(codec_eof)?;
+            }
+            TarsType::Float => {
+                self.cursor.read_f32::<BigEndian>().map_err(codec_eof)?;
+            }
+            TarsType::Double => {
+                self.cursor.read_f64::<BigEndian>().map_err(codec_eof)?;
+            }
             TarsType::String1 => {
-                let len = self.cursor.read_u8()? as usize;
-                self.cursor.set_position(self.cursor.position() + len as u64);
+                let len = self.cursor.read_u8().map_err(codec_eof)? as usize;
+                self.advance(len)?;
             }
             TarsType::String4 => {
-                let len = self.cursor.read_u32::<BigEndian>()? as usize;
-                self.cursor.set_position(self.cursor.position() + len as u64);
+                let len = self.cursor.read_u32::<BigEndian>().map_err(codec_eof)?;
+                let len = self.check_byte_len_u32(len)?;
+                self.advance(len)?;
             }
             TarsType::Map => {
                 let size = self.read_int32(0, true)?;
+                let size = self.check_len(size, 2)?;
                 for _ in 0..size {
                     // Skip key
                     let key_head = self.read_head()?;
-                    self.skip_field(&key_head)?;
+                    self.skip_field_depth(&key_head, depth + 1)?;
                     // Skip value
                     let val_head = self.read_head()?;
-                    self.skip_field(&val_head)?;
+                    self.skip_field_depth(&val_head, depth + 1)?;
                 }
             }
             TarsType::List => {
                 let size = self.read_int32(0, true)?;
+                let size = self.check_len(size, 1)?;
                 for _ in 0..size {
                     let item_head = self.read_head()?;
-                    self.skip_field(&item_head)?;
+                    self.skip_field_depth(&item_head, depth + 1)?;
                 }
             }
             TarsType::StructBegin => {
-                self.skip_to_struct_end()?;
+                self.skip_to_struct_end_depth(depth + 1)?;
             }
             TarsType::StructEnd => {}
             TarsType::ZeroTag => {}
             TarsType::SimpleList => {
                 let _inner_head = self.read_head()?;
-                let len = self.read_int32(0, true)? as usize;
-                self.cursor.set_position(self.cursor.position() + len as u64);
+                let raw_len = self.read_int32(0, true)?;
+                let len = self.check_len(raw_len, 1)?;
+                self.advance(len)?;
             }
         }
         Ok(())
     }
 
-    /// Skip to struct end marker
-    pub fn skip_to_struct_end(&mut self) -> Result<()> {
+    /// Skip to struct end marker with recursion depth bound
+    fn skip_to_struct_end_depth(&mut self, depth: usize) -> Result<()> {
+        if depth >= MAX_SKIP_DEPTH {
+            return Err(TarsError::Codec(format!(
+                "maximum nesting depth ({}) exceeded",
+                MAX_SKIP_DEPTH
+            )));
+        }
+
         while self.has_more() {
             let head = self.read_head()?;
             if head.is_struct_end() {
                 return Ok(());
             }
-            self.skip_field(&head)?;
+            self.skip_field_depth(&head, depth)?;
         }
         Err(TarsError::Codec("unexpected EOF before struct end".into()))
+    }
+
+    /// Skip to struct end marker
+    pub fn skip_to_struct_end(&mut self) -> Result<()> {
+        self.skip_to_struct_end_depth(0)
     }
 
     /// Read int8 value
@@ -160,13 +259,14 @@ impl<'a> Reader<'a> {
                     Ok(0)
                 }
             }
-            Some(head) => {
-                match head.ty {
-                    TarsType::ZeroTag => Ok(0),
-                    TarsType::Byte => Ok(self.cursor.read_i8()?),
-                    _ => Err(TarsError::Codec(format!("type mismatch for int8: {:?}", head.ty))),
-                }
-            }
+            Some(head) => match head.ty {
+                TarsType::ZeroTag => Ok(0),
+                TarsType::Byte => self.cursor.read_i8().map_err(codec_eof),
+                _ => Err(TarsError::Codec(format!(
+                    "type mismatch for int8: {:?}",
+                    head.ty
+                ))),
+            },
         }
     }
 
@@ -180,14 +280,15 @@ impl<'a> Reader<'a> {
                     Ok(0)
                 }
             }
-            Some(head) => {
-                match head.ty {
-                    TarsType::ZeroTag => Ok(0),
-                    TarsType::Byte => Ok(self.cursor.read_i8()? as i16),
-                    TarsType::Short => Ok(self.cursor.read_i16::<BigEndian>()?),
-                    _ => Err(TarsError::Codec(format!("type mismatch for int16: {:?}", head.ty))),
-                }
-            }
+            Some(head) => match head.ty {
+                TarsType::ZeroTag => Ok(0),
+                TarsType::Byte => Ok(self.cursor.read_i8().map_err(codec_eof)? as i16),
+                TarsType::Short => self.cursor.read_i16::<BigEndian>().map_err(codec_eof),
+                _ => Err(TarsError::Codec(format!(
+                    "type mismatch for int16: {:?}",
+                    head.ty
+                ))),
+            },
         }
     }
 
@@ -201,15 +302,16 @@ impl<'a> Reader<'a> {
                     Ok(0)
                 }
             }
-            Some(head) => {
-                match head.ty {
-                    TarsType::ZeroTag => Ok(0),
-                    TarsType::Byte => Ok(self.cursor.read_i8()? as i32),
-                    TarsType::Short => Ok(self.cursor.read_i16::<BigEndian>()? as i32),
-                    TarsType::Int => Ok(self.cursor.read_i32::<BigEndian>()?),
-                    _ => Err(TarsError::Codec(format!("type mismatch for int32: {:?}", head.ty))),
-                }
-            }
+            Some(head) => match head.ty {
+                TarsType::ZeroTag => Ok(0),
+                TarsType::Byte => Ok(self.cursor.read_i8().map_err(codec_eof)? as i32),
+                TarsType::Short => Ok(self.cursor.read_i16::<BigEndian>().map_err(codec_eof)? as i32),
+                TarsType::Int => self.cursor.read_i32::<BigEndian>().map_err(codec_eof),
+                _ => Err(TarsError::Codec(format!(
+                    "type mismatch for int32: {:?}",
+                    head.ty
+                ))),
+            },
         }
     }
 
@@ -223,17 +325,36 @@ impl<'a> Reader<'a> {
                     Ok(0)
                 }
             }
-            Some(head) => {
-                match head.ty {
-                    TarsType::ZeroTag => Ok(0),
-                    TarsType::Byte => Ok(self.cursor.read_i8()? as i64),
-                    TarsType::Short => Ok(self.cursor.read_i16::<BigEndian>()? as i64),
-                    TarsType::Int => Ok(self.cursor.read_i32::<BigEndian>()? as i64),
-                    TarsType::Long => Ok(self.cursor.read_i64::<BigEndian>()?),
-                    _ => Err(TarsError::Codec(format!("type mismatch for int64: {:?}", head.ty))),
-                }
-            }
+            Some(head) => match head.ty {
+                TarsType::ZeroTag => Ok(0),
+                TarsType::Byte => Ok(self.cursor.read_i8().map_err(codec_eof)? as i64),
+                TarsType::Short => Ok(self.cursor.read_i16::<BigEndian>().map_err(codec_eof)? as i64),
+                TarsType::Int => Ok(self.cursor.read_i32::<BigEndian>().map_err(codec_eof)? as i64),
+                TarsType::Long => self.cursor.read_i64::<BigEndian>().map_err(codec_eof),
+                _ => Err(TarsError::Codec(format!(
+                    "type mismatch for int64: {:?}",
+                    head.ty
+                ))),
+            },
         }
+    }
+
+    /// Read uint8 value (TARS wire format widens unsigned byte into int16)
+    pub fn read_uint8(&mut self, tag: u8, require: bool) -> Result<u8> {
+        let v = self.read_int16(tag, require)?;
+        u8::try_from(v).map_err(|_| TarsError::Codec(format!("uint8 out of range: {}", v)))
+    }
+
+    /// Read uint16 value (TARS wire format widens unsigned short into int32)
+    pub fn read_uint16(&mut self, tag: u8, require: bool) -> Result<u16> {
+        let v = self.read_int32(tag, require)?;
+        u16::try_from(v).map_err(|_| TarsError::Codec(format!("uint16 out of range: {}", v)))
+    }
+
+    /// Read uint32 value (TARS wire format widens unsigned int into int64)
+    pub fn read_uint32(&mut self, tag: u8, require: bool) -> Result<u32> {
+        let v = self.read_int64(tag, require)?;
+        u32::try_from(v).map_err(|_| TarsError::Codec(format!("uint32 out of range: {}", v)))
     }
 
     /// Read float value
@@ -246,13 +367,14 @@ impl<'a> Reader<'a> {
                     Ok(0.0)
                 }
             }
-            Some(head) => {
-                match head.ty {
-                    TarsType::ZeroTag => Ok(0.0),
-                    TarsType::Float => Ok(self.cursor.read_f32::<BigEndian>()?),
-                    _ => Err(TarsError::Codec(format!("type mismatch for float: {:?}", head.ty))),
-                }
-            }
+            Some(head) => match head.ty {
+                TarsType::ZeroTag => Ok(0.0),
+                TarsType::Float => self.cursor.read_f32::<BigEndian>().map_err(codec_eof),
+                _ => Err(TarsError::Codec(format!(
+                    "type mismatch for float: {:?}",
+                    head.ty
+                ))),
+            },
         }
     }
 
@@ -266,14 +388,15 @@ impl<'a> Reader<'a> {
                     Ok(0.0)
                 }
             }
-            Some(head) => {
-                match head.ty {
-                    TarsType::ZeroTag => Ok(0.0),
-                    TarsType::Float => Ok(self.cursor.read_f32::<BigEndian>()? as f64),
-                    TarsType::Double => Ok(self.cursor.read_f64::<BigEndian>()?),
-                    _ => Err(TarsError::Codec(format!("type mismatch for double: {:?}", head.ty))),
-                }
-            }
+            Some(head) => match head.ty {
+                TarsType::ZeroTag => Ok(0.0),
+                TarsType::Float => Ok(self.cursor.read_f32::<BigEndian>().map_err(codec_eof)? as f64),
+                TarsType::Double => self.cursor.read_f64::<BigEndian>().map_err(codec_eof),
+                _ => Err(TarsError::Codec(format!(
+                    "type mismatch for double: {:?}",
+                    head.ty
+                ))),
+            },
         }
     }
 
@@ -294,13 +417,31 @@ impl<'a> Reader<'a> {
             }
             Some(head) => {
                 let len = match head.ty {
-                    TarsType::String1 => self.cursor.read_u8()? as usize,
-                    TarsType::String4 => self.cursor.read_u32::<BigEndian>()? as usize,
-                    _ => return Err(TarsError::Codec(format!("type mismatch for string: {:?}", head.ty))),
+                    TarsType::String1 => {
+                        let n = self.cursor.read_u8().map_err(codec_eof)? as usize;
+                        if n > self.remaining() {
+                            return Err(TarsError::Codec(format!(
+                                "string length {} exceeds remaining {} bytes",
+                                n,
+                                self.remaining()
+                            )));
+                        }
+                        n
+                    }
+                    TarsType::String4 => {
+                        let n = self.cursor.read_u32::<BigEndian>().map_err(codec_eof)?;
+                        self.check_byte_len_u32(n)?
+                    }
+                    _ => {
+                        return Err(TarsError::Codec(format!(
+                            "type mismatch for string: {:?}",
+                            head.ty
+                        )))
+                    }
                 };
 
                 let mut buf = vec![0u8; len];
-                self.cursor.read_exact(&mut buf)?;
+                self.cursor.read_exact(&mut buf).map_err(codec_eof)?;
                 String::from_utf8(buf).map_err(|e| TarsError::Codec(format!("invalid UTF-8: {}", e)))
             }
         }
@@ -316,32 +457,42 @@ impl<'a> Reader<'a> {
                     Ok(Vec::new())
                 }
             }
-            Some(head) => {
-                match head.ty {
-                    TarsType::SimpleList => {
-                        // Read inner head (should be Byte)
-                        let _inner_head = self.read_head()?;
-                        let len = self.read_int32(0, true)? as usize;
-                        let mut buf = vec![0u8; len];
-                        self.cursor.read_exact(&mut buf)?;
-                        Ok(buf)
-                    }
-                    TarsType::List => {
-                        let len = self.read_int32(0, true)? as usize;
-                        let mut buf = Vec::with_capacity(len);
-                        for _ in 0..len {
-                            let item_head = self.read_head()?;
-                            match item_head.ty {
-                                TarsType::ZeroTag => buf.push(0),
-                                TarsType::Byte => buf.push(self.cursor.read_i8()? as u8),
-                                _ => return Err(TarsError::Codec(format!("invalid byte array element: {:?}", item_head.ty))),
+            Some(head) => match head.ty {
+                TarsType::SimpleList => {
+                    // Read inner head (should be Byte)
+                    let _inner_head = self.read_head()?;
+                    let raw_len = self.read_int32(0, true)?;
+                    let len = self.check_len(raw_len, 1)?;
+                    let mut buf = vec![0u8; len];
+                    self.cursor.read_exact(&mut buf).map_err(codec_eof)?;
+                    Ok(buf)
+                }
+                TarsType::List => {
+                    let raw_len = self.read_int32(0, true)?;
+                    let len = self.check_len(raw_len, 1)?;
+                    let mut buf = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let item_head = self.read_head()?;
+                        match item_head.ty {
+                            TarsType::ZeroTag => buf.push(0),
+                            TarsType::Byte => {
+                                buf.push(self.cursor.read_i8().map_err(codec_eof)? as u8)
+                            }
+                            _ => {
+                                return Err(TarsError::Codec(format!(
+                                    "invalid byte array element: {:?}",
+                                    item_head.ty
+                                )))
                             }
                         }
-                        Ok(buf)
                     }
-                    _ => Err(TarsError::Codec(format!("type mismatch for bytes: {:?}", head.ty))),
+                    Ok(buf)
                 }
-            }
+                _ => Err(TarsError::Codec(format!(
+                    "type mismatch for bytes: {:?}",
+                    head.ty
+                ))),
+            },
         }
     }
 
@@ -357,9 +508,14 @@ impl<'a> Reader<'a> {
             }
             Some(head) => {
                 if head.ty != TarsType::Map {
-                    return Err(TarsError::Codec(format!("type mismatch for map: {:?}", head.ty)));
+                    return Err(TarsError::Codec(format!(
+                        "type mismatch for map: {:?}",
+                        head.ty
+                    )));
                 }
-                self.read_int32(0, true)
+                let size = self.read_int32(0, true)?;
+                self.check_len(size, 2)?;
+                Ok(size)
             }
         }
     }
@@ -376,9 +532,14 @@ impl<'a> Reader<'a> {
             }
             Some(head) => {
                 if head.ty != TarsType::List {
-                    return Err(TarsError::Codec(format!("type mismatch for list: {:?}", head.ty)));
+                    return Err(TarsError::Codec(format!(
+                        "type mismatch for list: {:?}",
+                        head.ty
+                    )));
                 }
-                self.read_int32(0, true)
+                let size = self.read_int32(0, true)?;
+                self.check_len(size, 1)?;
+                Ok(size)
             }
         }
     }
@@ -395,7 +556,10 @@ impl<'a> Reader<'a> {
             }
             Some(head) => {
                 if head.ty != TarsType::StructBegin {
-                    return Err(TarsError::Codec(format!("type mismatch for struct: {:?}", head.ty)));
+                    return Err(TarsError::Codec(format!(
+                        "type mismatch for struct: {:?}",
+                        head.ty
+                    )));
                 }
                 Ok(true)
             }
@@ -424,7 +588,10 @@ impl<'a> Reader<'a> {
             }
             Some(head) => {
                 if head.ty != TarsType::List {
-                    return Err(TarsError::Codec(format!("type mismatch for list: {:?}", head.ty)));
+                    return Err(TarsError::Codec(format!(
+                        "type mismatch for list: {:?}",
+                        head.ty
+                    )));
                 }
                 Ok(true)
             }
@@ -432,9 +599,14 @@ impl<'a> Reader<'a> {
     }
 
     /// Read a string->string map
-    pub fn read_string_map(&mut self, tag: u8, require: bool) -> Result<std::collections::HashMap<String, String>> {
+    pub fn read_string_map(
+        &mut self,
+        tag: u8,
+        require: bool,
+    ) -> Result<std::collections::HashMap<String, String>> {
         let size = self.read_map_begin(tag, require)?;
-        let mut map = std::collections::HashMap::with_capacity(size as usize);
+        let cap = (size as usize).min(self.remaining() / 2);
+        let mut map = std::collections::HashMap::with_capacity(cap);
         for _ in 0..size {
             let key = self.read_string(0, true)?;
             let value = self.read_string(1, true)?;

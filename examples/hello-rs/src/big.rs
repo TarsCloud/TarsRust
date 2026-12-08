@@ -128,7 +128,7 @@ pub mod demo {
             __out.name = <String as TarsDecode>::decode(reader, 0, true)?;
             __out.points = {
                 let __len = reader.read_list_begin(1, true)?;
-                let mut __vec: Vec<Point> = Vec::with_capacity(__len as usize);
+                let mut __vec: Vec<Point> = Vec::with_capacity((__len as usize).min(reader.remaining()));
                 for _ in 0..__len {
                     let __item: Point = <Point as TarsDecode>::decode(reader, 0, true)?;
                     __vec.push(__item);
@@ -138,7 +138,7 @@ pub mod demo {
             __out.color = <Color as TarsDecode>::decode(reader, 2, false)?;
             __out.tags = {
                 let __len = reader.read_map_begin(3, false)?;
-                let mut __map: HashMap<String, i32> = HashMap::with_capacity(__len as usize);
+                let mut __map: HashMap<String, i32> = HashMap::with_capacity((__len as usize).min(reader.remaining() / 2));
                 for _ in 0..__len {
                     let __k: String = <String as TarsDecode>::decode(reader, 0, true)?;
                     let __v: i32 = <i32 as TarsDecode>::decode(reader, 1, true)?;
@@ -215,7 +215,7 @@ pub mod demo {
             let __ret: i32 = <i32 as TarsDecode>::decode(&mut __reader, 0, true)?;
             let __out_doubled: Vec<i32> = {
                 let __len = __reader.read_list_begin(2, true)?;
-                let mut __vec: Vec<i32> = Vec::with_capacity(__len as usize);
+                let mut __vec: Vec<i32> = Vec::with_capacity((__len as usize).min(__reader.remaining()));
                 for _ in 0..__len {
                     let __item: i32 = <i32 as TarsDecode>::decode(&mut __reader, 0, true)?;
                     __vec.push(__item);
@@ -263,7 +263,7 @@ pub mod demo {
                     let mut __reader = Reader::new(&__req.s_buffer);
                     let values: Vec<i32> = {
                         let __len = __reader.read_list_begin(1, true)?;
-                        let mut __vec: Vec<i32> = Vec::with_capacity(__len as usize);
+                        let mut __vec: Vec<i32> = Vec::with_capacity((__len as usize).min(__reader.remaining()));
                         for _ in 0..__len {
                             let __item: i32 = <i32 as TarsDecode>::decode(&mut __reader, 0, true)?;
                             __vec.push(__item);
@@ -286,7 +286,7 @@ pub mod demo {
                     let mut __out = Buffer::new();
                     Ok(__out.to_bytes())
                 }
-                __other => Err(TarsError::Protocol(format!("unknown method: {}", __other))),
+                __other => Err(TarsError::ServerError { code: consts::TARS_SERVER_NO_FUNC_ERR, message: format!("unknown method: {}", __other) }),
             }
         }
     }
@@ -305,8 +305,27 @@ pub mod demo {
                         .encode().unwrap_or_default();
                 }
             };
+            // Populate Context from incoming RequestPacket (context, dyeing, trace, packet type, timeout)
+            ctx.set_packet_type(__req.c_packet_type);
+            if __req.i_timeout > 0 {
+                ctx.set_timeout(std::time::Duration::from_millis(__req.i_timeout as u64));
+            }
+            for (__k, __v) in &__req.context {
+                ctx.set(__k.clone(), __v.clone());
+            }
+            if let Some(__dye) = __req.status.get(consts::STATUS_DYED_KEY) {
+                ctx.set_dyeing_key(__dye.clone());
+            }
+            if let Some(__trace) = __req.status.get(consts::STATUS_TRACE_KEY) {
+                ctx.set_trace_key(__trace.clone());
+            }
             let __request_id = __req.i_request_id;
-            match self.__dispatch(ctx, &__req).await {
+            let __oneway = __req.is_oneway();
+            let __res = self.__dispatch(ctx, &__req).await;
+            if __oneway {
+                return Vec::new();
+            }
+            match __res {
                 Ok(__buf) => ResponsePacket::success(__request_id, __buf).encode().unwrap_or_default(),
                 Err(TarsError::ServerError { code, message }) => ResponsePacket::error(__request_id, code, &message).encode().unwrap_or_default(),
                 Err(e) => ResponsePacket::error(__request_id, consts::TARS_SERVER_UNKNOWN_ERR, &e.to_string()).encode().unwrap_or_default(),

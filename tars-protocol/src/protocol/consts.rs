@@ -1,23 +1,26 @@
 //! Protocol constants
 
-/// Tars protocol version
+/// Tars protocol version (aligned with official BaseF.tars)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i16)]
 pub enum TarsVersion {
     /// Standard Tars protocol
     Tars = 1,
     /// TUP protocol
-    Tup = 2,
+    Tup = 3,
+    /// XML protocol
+    Xml = 4,
     /// JSON protocol
-    Json = 3,
+    Json = 5,
 }
 
 impl TarsVersion {
     pub fn from_i16(value: i16) -> Option<Self> {
         match value {
             1 => Some(TarsVersion::Tars),
-            2 => Some(TarsVersion::Tup),
-            3 => Some(TarsVersion::Json),
+            3 => Some(TarsVersion::Tup),
+            4 => Some(TarsVersion::Xml),
+            5 => Some(TarsVersion::Json),
             _ => None,
         }
     }
@@ -63,14 +66,19 @@ impl From<PacketType> for i8 {
     }
 }
 
-/// Message type flags
+/// Message type flags (bitmask, aligned with official BaseF.tars)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MessageType(pub i32);
 
 impl MessageType {
-    pub const NULL: MessageType = MessageType(0);
-    pub const DYED: MessageType = MessageType(4);
-    pub const TRACE: MessageType = MessageType(8);
+    pub const NULL: MessageType = MessageType(0x00);
+    pub const HASH: MessageType = MessageType(0x01);
+    pub const GRID: MessageType = MessageType(0x02);
+    pub const DYED: MessageType = MessageType(0x04);
+    pub const SAMPLE: MessageType = MessageType(0x08);
+    pub const ASYNC: MessageType = MessageType(0x10);
+    pub const SET_NAME: MessageType = MessageType(0x80);
+    pub const TRACE: MessageType = MessageType(0x100);
 
     pub fn has_flag(&self, flag: MessageType) -> bool {
         (self.0 & flag.0) != 0
@@ -85,19 +93,39 @@ impl MessageType {
     }
 }
 
-/// Return codes
+/// Return codes (aligned with official BaseF.tars)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ReturnCode {
     /// Success
     Success = 0,
-    /// Decode error
+    /// Server decode error
     DecodeError = -1,
-    /// Queue timeout
-    QueueTimeout = -2,
-    /// Invoke timeout
-    InvokeTimeout = -3,
-    /// Unknown error
+    /// Server encode error
+    EncodeError = -2,
+    /// Server has no such function
+    NoFuncError = -3,
+    /// Server has no such servant
+    NoServantError = -4,
+    /// Server grid state mismatch
+    ResetGrid = -5,
+    /// Server queue timeout
+    QueueTimeout = -6,
+    /// Invoke / async call timeout
+    InvokeTimeout = -7,
+    /// Proxy connect error
+    ProxyConnectError = -8,
+    /// Server overload
+    ServerOverload = -9,
+    /// Client adapter null (no available endpoint)
+    AdapterNull = -10,
+    /// Invalid SET invocation
+    InvokeByInvalidEset = -11,
+    /// Client decode error
+    ClientDecodeError = -12,
+    /// Send request error
+    SendRequestError = -13,
+    /// Unknown server error
     UnknownError = -99,
 }
 
@@ -106,8 +134,18 @@ impl ReturnCode {
         match value {
             0 => Some(ReturnCode::Success),
             -1 => Some(ReturnCode::DecodeError),
-            -2 => Some(ReturnCode::QueueTimeout),
-            -3 => Some(ReturnCode::InvokeTimeout),
+            -2 => Some(ReturnCode::EncodeError),
+            -3 => Some(ReturnCode::NoFuncError),
+            -4 => Some(ReturnCode::NoServantError),
+            -5 => Some(ReturnCode::ResetGrid),
+            -6 => Some(ReturnCode::QueueTimeout),
+            -7 => Some(ReturnCode::InvokeTimeout),
+            -8 => Some(ReturnCode::ProxyConnectError),
+            -9 => Some(ReturnCode::ServerOverload),
+            -10 => Some(ReturnCode::AdapterNull),
+            -11 => Some(ReturnCode::InvokeByInvalidEset),
+            -12 => Some(ReturnCode::ClientDecodeError),
+            -13 => Some(ReturnCode::SendRequestError),
             -99 => Some(ReturnCode::UnknownError),
             _ => None,
         }

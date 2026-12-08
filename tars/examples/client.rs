@@ -16,8 +16,6 @@ const TYPE_INT32: u8 = 2;
 const TYPE_STRING1: u8 = 6;
 const TYPE_STRING4: u8 = 7;
 const TYPE_MAP: u8 = 8;
-const TYPE_STRUCT_BEGIN: u8 = 10;
-const TYPE_STRUCT_END: u8 = 11;
 const TYPE_ZERO_TAG: u8 = 12;
 
 /// TLV buffer writer
@@ -84,14 +82,6 @@ impl Buffer {
         self.write_int32(size, 0);
     }
 
-    fn write_struct_begin(&mut self, tag: u8) {
-        self.write_head(TYPE_STRUCT_BEGIN, tag);
-    }
-
-    fn write_struct_end(&mut self) {
-        self.write_head(TYPE_STRUCT_END, 0);
-    }
-
     fn to_bytes(&self) -> Vec<u8> {
         self.data.clone()
     }
@@ -106,6 +96,7 @@ impl Buffer {
 }
 
 /// Encode RequestPacket
+#[allow(clippy::too_many_arguments)]
 fn encode_request(
     version: i16,
     packet_type: i8,
@@ -248,13 +239,11 @@ impl<'a> Reader<'a> {
                 }
             }
             10 => { // struct begin
-                loop {
-                    if let Some((sty, _)) = self.read_head() {
-                        if sty == 11 { break; }
-                        self.skip_field(sty);
-                    } else {
+                while let Some((sty, _)) = self.read_head() {
+                    if sty == 11 {
                         break;
                     }
+                    self.skip_field(sty);
                 }
             }
             12 => {} // zero tag - no data

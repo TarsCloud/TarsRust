@@ -54,19 +54,19 @@ impl LogInfo {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut info = LogInfo::default();
-        info.appname = reader.read_string(0, true)?;
-        info.servername = reader.read_string(1, true)?;
-        info.filename = reader.read_string(2, true)?;
-        info.format = reader.read_string(3, true)?;
-        info.setdivision = reader.read_string(4, false).unwrap_or_default();
-        info.has_suffix = reader.read_bool(5, false).unwrap_or(true);
-        info.has_app_prefix = reader.read_bool(6, false).unwrap_or(true);
-        info.has_square_bracket = reader.read_bool(7, false).unwrap_or(false);
-        info.concat_str = reader.read_string(8, false).unwrap_or_else(|_| "_".to_string());
-        info.separator = reader.read_string(9, false).unwrap_or_else(|_| "|".to_string());
-        info.log_type = reader.read_string(10, false).unwrap_or_default();
-        Ok(info)
+        Ok(LogInfo {
+            appname: reader.read_string(0, true)?,
+            servername: reader.read_string(1, true)?,
+            filename: reader.read_string(2, true)?,
+            format: reader.read_string(3, true)?,
+            setdivision: reader.read_string(4, false).unwrap_or_default(),
+            has_suffix: reader.read_bool(5, false).unwrap_or(true),
+            has_app_prefix: reader.read_bool(6, false).unwrap_or(true),
+            has_square_bracket: reader.read_bool(7, false).unwrap_or(false),
+            concat_str: reader.read_string(8, false).unwrap_or_else(|_| "_".to_string()),
+            separator: reader.read_string(9, false).unwrap_or_else(|_| "|".to_string()),
+            log_type: reader.read_string(10, false).unwrap_or_default(),
+        })
     }
 }
 

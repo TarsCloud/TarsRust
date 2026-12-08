@@ -6,11 +6,15 @@ use std::sync::Arc;
 use std::collections::HashMap;
 use parking_lot::RwLock;
 use once_cell::sync::OnceCell;
+use tracing::warn;
 
 use crate::servant::ServantProxy;
 use tars_core::{Result, TarsError};
 use tars_protocol::endpoint::parse_obj_name;
 use tars_protocol::Endpoint;
+use tars_registry::registry::{EndpointManager, Registrar, TarsRegistry};
+use tars_registry::stat::StatReporter;
+use tars_transport::filter::Filters;
 use tars_transport::transport::TarsClientConfig;
 use tars_util::ClientConfig;
 
@@ -25,6 +29,12 @@ pub struct Communicator {
     proxies: RwLock<HashMap<String, Arc<ServantProxy>>>,
     /// Properties
     properties: RwLock<HashMap<String, String>>,
+    /// Registry client for service discovery
+    registrar: RwLock<Option<Arc<dyn Registrar>>>,
+    /// Optional stat reporter propagated to created proxies
+    stat_reporter: RwLock<Option<Arc<StatReporter>>>,
+    /// Optional client filters propagated to created proxies
+    filters: RwLock<Option<Arc<Filters>>>,
 }
 
 impl Default for Communicator {
@@ -40,13 +50,20 @@ impl Communicator {
             config: RwLock::new(ClientConfig::default()),
             proxies: RwLock::new(HashMap::new()),
             properties: RwLock::new(HashMap::new()),
+            registrar: RwLock::new(None),
+            stat_reporter: RwLock::new(None),
+            filters: RwLock::new(None),
         }
     }
 
     /// Create with configuration
     pub fn with_config(config: ClientConfig) -> Self {
         let comm = Self::new();
+        let locator = config.locator.clone();
         *comm.config.write() = config;
+        if !locator.is_empty() {
+            *comm.registrar.write() = Some(Arc::new(TarsRegistry::new(&locator)));
+        }
         comm
     }
 
@@ -62,10 +79,34 @@ impl Communicator {
         self.config.read().clone()
     }
 
-    /// Set locator
+    /// Set locator (initializes TarsRegistry for service discovery)
     pub fn set_locator(&self, locator: &str) {
         self.config.write().locator = locator.to_string();
         self.set_property("locator", locator);
+        if !locator.is_empty() {
+            *self.registrar.write() = Some(Arc::new(TarsRegistry::new(locator)));
+        }
+    }
+
+    /// Set a custom Registrar implementation (e.g., for testing or custom discovery backends)
+    pub fn set_registrar(&self, registrar: Arc<dyn Registrar>) {
+        *self.registrar.write() = Some(registrar);
+    }
+
+    /// Attach a StatReporter to be wired into newly created and existing ServantProxies
+    pub fn set_stat_reporter(&self, reporter: Arc<StatReporter>) {
+        *self.stat_reporter.write() = Some(Arc::clone(&reporter));
+        for proxy in self.proxies.read().values() {
+            proxy.set_stat_reporter(Arc::clone(&reporter));
+        }
+    }
+
+    /// Attach client Filters to be wired into newly created and existing ServantProxies
+    pub fn set_filters(&self, filters: Arc<Filters>) {
+        *self.filters.write() = Some(Arc::clone(&filters));
+        for proxy in self.proxies.read().values() {
+            proxy.set_filters(Arc::clone(&filters));
+        }
     }
 
     /// Get locator
@@ -75,7 +116,9 @@ impl Communicator {
 
     /// Set a property
     pub fn set_property(&self, key: &str, value: &str) {
-        self.properties.write().insert(key.to_string(), value.to_string());
+        self.properties
+            .write()
+            .insert(key.to_string(), value.to_string());
     }
 
     /// Get a property
@@ -83,42 +126,18 @@ impl Communicator {
         self.properties.read().get(key).cloned()
     }
 
-    /// Create servant proxy from object name string
-    ///
-    /// # Arguments
-    ///
-    /// * `obj_name` - Object name, can be:
-    ///   - "App.Server.Obj" - Query from registry
-    ///   - "App.Server.Obj@tcp -h 127.0.0.1 -p 10000" - Direct connection
-    ///
-    /// # Returns
-    ///
-    /// Arc<ServantProxy> that can be used for RPC calls
-    pub fn string_to_proxy(&self, obj_name: &str) -> Result<Arc<ServantProxy>> {
-        if obj_name.is_empty() {
-            return Err(TarsError::InvalidArgument("empty object name".into()));
+    /// Build a ServantProxy and insert it into the cache under write-lock (race-free, fixes A7)
+    fn create_and_cache_proxy(
+        &self,
+        cache_key: &str,
+        name: &str,
+        endpoints: Vec<Endpoint>,
+    ) -> Arc<ServantProxy> {
+        let mut proxies = self.proxies.write();
+        if let Some(existing) = proxies.get(cache_key) {
+            return Arc::clone(existing);
         }
 
-        // Check cache
-        {
-            let proxies = self.proxies.read();
-            if let Some(proxy) = proxies.get(obj_name) {
-                return Ok(Arc::clone(proxy));
-            }
-        }
-
-        // Parse object name
-        let (name, endpoints) = parse_obj_name(obj_name);
-
-        let endpoints = if endpoints.is_empty() {
-            // TODO: Query from registry
-            // For now, return error if no direct endpoints
-            return Err(TarsError::ServiceNotFound(name));
-        } else {
-            endpoints
-        };
-
-        // Create client config
         let config = self.config.read();
         let client_config = TarsClientConfig::tcp()
             .with_queue_len(config.queue_len)
@@ -127,12 +146,106 @@ impl Communicator {
             .with_write_timeout(config.write_timeout_duration())
             .with_dial_timeout(config.dial_timeout_duration());
 
-        // Create proxy
-        let proxy = Arc::new(ServantProxy::new(&name, endpoints, client_config));
+        let proxy = Arc::new(ServantProxy::new(name, endpoints, client_config));
         proxy.set_timeout(config.async_invoke_timeout);
 
-        // Cache proxy
-        self.proxies.write().insert(obj_name.to_string(), Arc::clone(&proxy));
+        if let Some(ref reporter) = *self.stat_reporter.read() {
+            proxy.set_stat_reporter(Arc::clone(reporter));
+        }
+        if let Some(ref filters) = *self.filters.read() {
+            proxy.set_filters(Arc::clone(filters));
+        }
+
+        proxies.insert(cache_key.to_string(), Arc::clone(&proxy));
+        proxy
+    }
+
+    /// Create servant proxy from object name string (direct endpoint mode)
+    ///
+    /// For registry-based service discovery ("App.Server.Obj" without `@endpoints`),
+    /// use [`string_to_proxy_async`](Self::string_to_proxy_async).
+    pub fn string_to_proxy(&self, obj_name: &str) -> Result<Arc<ServantProxy>> {
+        if obj_name.is_empty() {
+            return Err(TarsError::InvalidArgument("empty object name".into()));
+        }
+
+        // Fast-path read cache check
+        if let Some(proxy) = self.proxies.read().get(obj_name) {
+            return Ok(Arc::clone(proxy));
+        }
+
+        // Parse object name
+        let (name, endpoints) = parse_obj_name(obj_name);
+
+        if endpoints.is_empty() {
+            return Err(TarsError::ServiceNotFound(name));
+        }
+
+        Ok(self.create_and_cache_proxy(obj_name, &name, endpoints))
+    }
+
+    /// Create servant proxy with automatic TARS registry service discovery and periodic refresh
+    ///
+    /// Supports both direct endpoints (`App.Server.Obj@tcp -h ...`) and registry lookup
+    /// (`App.Server.Obj` when a locator or registrar is configured).
+    pub async fn string_to_proxy_async(&self, obj_name: &str) -> Result<Arc<ServantProxy>> {
+        if obj_name.is_empty() {
+            return Err(TarsError::InvalidArgument("empty object name".into()));
+        }
+
+        if let Some(proxy) = self.proxies.read().get(obj_name) {
+            return Ok(Arc::clone(proxy));
+        }
+
+        let (name, endpoints) = parse_obj_name(obj_name);
+        if !endpoints.is_empty() {
+            return Ok(self.create_and_cache_proxy(obj_name, &name, endpoints));
+        }
+
+        let registrar = self
+            .registrar
+            .read()
+            .clone()
+            .ok_or_else(|| TarsError::ServiceNotFound(name.clone()))?;
+
+        let refresh_interval_ms = self.config.read().refresh_endpoint_interval.max(1000);
+        let manager = Arc::new(
+            EndpointManager::new(&name, registrar).with_refresh_interval(refresh_interval_ms),
+        );
+        manager.refresh().await?;
+
+        let active = manager.get_active().await;
+        if active.is_empty() {
+            return Err(TarsError::ServiceNotFound(name));
+        }
+
+        let proxy = self.create_and_cache_proxy(obj_name, &name, active);
+
+        // Background endpoint refresh task keeps ServantProxy endpoints synced with registry
+        let weak_proxy = Arc::downgrade(&proxy);
+        let interval = std::time::Duration::from_millis(refresh_interval_ms);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            // Skip immediate first tick since we just refreshed above
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(p) = weak_proxy.upgrade() else {
+                    break;
+                };
+                match manager.refresh().await {
+                    Ok(()) => {
+                        let eps = manager.get_active().await;
+                        if !eps.is_empty() {
+                            p.refresh_endpoints(eps);
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Failed to refresh endpoints for {}: {}", p.name(), e);
+                    }
+                }
+            }
+        });
 
         Ok(proxy)
     }
@@ -153,7 +266,7 @@ impl Communicator {
 
     /// Calculate hash key for this communicator (for endpoint manager)
     pub fn hash_key(&self) -> String {
-        use md5::{Md5, Digest};
+        use md5::{Digest, Md5};
 
         let mut hasher = Md5::new();
         let props = self.properties.read();
