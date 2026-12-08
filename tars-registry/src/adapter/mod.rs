@@ -43,8 +43,12 @@ struct AdapterShared {
 impl AdapterShared {
     fn new_handler(self: &Arc<Self>, client_id: u64) -> Arc<AdapterProtocolHandler> {
         Arc::new(AdapterProtocolHandler {
-            shared: Arc::clone(self),
+            shared: Arc::downgrade(self),
             client_id,
+            responses: Arc::clone(&self.responses),
+            push_callback: Arc::clone(&self.push_callback),
+            protocol: Arc::clone(&self.protocol),
+            active_client_id: Arc::clone(&self.active_client_id),
         })
     }
 
@@ -140,7 +144,7 @@ impl AdapterProxy {
         let protocol_lock: Arc<RwLock<Arc<dyn Protocol>>> = Arc::new(RwLock::new(protocol));
 
         let shared = Arc::new_cyclic(|weak_shared: &Weak<AdapterShared>| {
-            let initial_handler = Arc::new(DeferredHandler {
+            let initial_handler = Arc::new(AdapterProtocolHandler {
                 shared: weak_shared.clone(),
                 client_id: 1,
                 responses: Arc::clone(&responses),
@@ -565,9 +569,11 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-/// Protocol handler used for the initial `TarsClient` (holds `Weak<AdapterShared>` to avoid cycle
-/// during `Arc::new_cyclic` construction).
-struct DeferredHandler {
+/// Protocol handler for `AdapterProxy`'s `TarsClient` instances.
+///
+/// Holds `Weak<AdapterShared>` (never a strong `Arc`) so `AdapterShared -> TarsClient ->
+/// AdapterProtocolHandler` never forms a reference cycle on initial creation or `_reconnect_` swap.
+struct AdapterProtocolHandler {
     shared: Weak<AdapterShared>,
     client_id: u64,
     responses: Arc<DashMap<i32, PendingResponse>>,
@@ -576,7 +582,7 @@ struct DeferredHandler {
     active_client_id: Arc<AtomicU64>,
 }
 
-impl ClientProtocol for DeferredHandler {
+impl ClientProtocol for AdapterProtocolHandler {
     fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
         self.protocol.read().parse_package(buff)
     }
@@ -601,8 +607,10 @@ impl ClientProtocol for DeferredHandler {
                     cb(buf);
                 }
             }
-        } else if let Some((_, pending)) = self.responses.remove(&resp.i_request_id) {
-            let _ = pending.tx.send(resp);
+        } else if resp.c_packet_type != consts::TARS_ONEWAY {
+            if let Some((_, pending)) = self.responses.remove(&resp.i_request_id) {
+                let _ = pending.tx.send(resp);
+            }
         }
     }
 
@@ -611,36 +619,6 @@ impl ClientProtocol for DeferredHandler {
         // An old client draining via `grace_close` after `_reconnect_` must not disturb the new one.
         if self.active_client_id.load(Ordering::Acquire) == self.client_id {
             self.responses.clear();
-        }
-    }
-}
-
-/// Protocol handler for swapped-in `TarsClient` instances after `_reconnect_`.
-struct AdapterProtocolHandler {
-    shared: Arc<AdapterShared>,
-    client_id: u64,
-}
-
-impl ClientProtocol for AdapterProtocolHandler {
-    fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
-        self.shared.protocol.read().parse_package(buff)
-    }
-
-    fn recv(&self, pkg: Vec<u8>) {
-        let resp = match self.shared.protocol.read().response_unpack(&pkg) {
-            Ok(r) => r,
-            Err(e) => {
-                debug!("Failed to decode response: {}", e);
-                return;
-            }
-        };
-
-        dispatch_response(&self.shared, resp);
-    }
-
-    fn on_disconnect(&self) {
-        if self.shared.active_client_id.load(Ordering::Acquire) == self.client_id {
-            self.shared.responses.clear();
         }
     }
 }
@@ -762,15 +740,32 @@ mod tests {
 
         let new_client = adapter.client();
         assert_ne!(Arc::as_ptr(&new_client), old_ptr);
+        let weak_shared = Arc::downgrade(&adapter.shared);
+        let weak_new_client = Arc::downgrade(&new_client);
+        drop(new_client);
 
         // Wait for grace_close on old client to complete
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(old_client.is_closed());
-        assert!(!new_client.is_closed());
+        assert!(!adapter.client().is_closed());
         // Pending response registered for the adapter must NOT have been wiped by old_client closing
         assert_eq!(adapter.pending_responses(), 1);
 
+        drop(old_client);
         adapter.close();
+        drop(adapter);
+
+        // Verify no Arc reference cycle keeps AdapterShared or the swapped TarsClient alive
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            weak_shared.upgrade().is_none(),
+            "AdapterShared leaked via Arc cycle after _reconnect_"
+        );
+        assert!(
+            weak_new_client.upgrade().is_none(),
+            "swapped TarsClient leaked via Arc cycle after _reconnect_"
+        );
+
         drop(listener);
     }
 
