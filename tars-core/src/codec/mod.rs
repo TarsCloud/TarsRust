@@ -137,6 +137,13 @@ impl TarsEncode for Vec<u8> {
     }
 }
 
+impl TarsEncode for Vec<i8> {
+    fn encode(&self, buf: &mut Buffer, tag: u8) -> crate::Result<()> {
+        let bytes: Vec<u8> = self.iter().map(|&b| b as u8).collect();
+        buf.write_bytes(&bytes, tag)
+    }
+}
+
 impl TarsEncode for Vec<i32> {
     fn encode(&self, buf: &mut Buffer, tag: u8) -> crate::Result<()> {
         buf.write_head(TarsType::List, tag)?;
@@ -258,6 +265,65 @@ impl TarsDecode for String {
 impl TarsDecode for Vec<u8> {
     fn decode(reader: &mut Reader, tag: u8, require: bool) -> crate::Result<Self> {
         reader.read_bytes(tag, require)
+    }
+}
+
+impl TarsDecode for Vec<i8> {
+    fn decode(reader: &mut Reader, tag: u8, require: bool) -> crate::Result<Self> {
+        let bytes = reader.read_bytes(tag, require)?;
+        Ok(bytes.into_iter().map(|b| b as i8).collect())
+    }
+}
+
+impl TarsDecode for Vec<i32> {
+    fn decode(reader: &mut Reader, tag: u8, require: bool) -> crate::Result<Self> {
+        let size = reader.read_list_begin(tag, require)?;
+        let cap = (size as usize).min(reader.remaining());
+        let mut items = Vec::with_capacity(cap);
+        for _ in 0..size {
+            items.push(reader.read_int32(0, true)?);
+        }
+        Ok(items)
+    }
+}
+
+impl TarsDecode for Vec<i64> {
+    fn decode(reader: &mut Reader, tag: u8, require: bool) -> crate::Result<Self> {
+        let size = reader.read_list_begin(tag, require)?;
+        let cap = (size as usize).min(reader.remaining());
+        let mut items = Vec::with_capacity(cap);
+        for _ in 0..size {
+            items.push(reader.read_int64(0, true)?);
+        }
+        Ok(items)
+    }
+}
+
+impl TarsDecode for Vec<String> {
+    fn decode(reader: &mut Reader, tag: u8, require: bool) -> crate::Result<Self> {
+        let size = reader.read_list_begin(tag, require)?;
+        let cap = (size as usize).min(reader.remaining());
+        let mut items = Vec::with_capacity(cap);
+        for _ in 0..size {
+            items.push(reader.read_string(0, true)?);
+        }
+        Ok(items)
+    }
+}
+
+impl<K: TarsDecode + Eq + std::hash::Hash, V: TarsDecode> TarsDecode
+    for std::collections::HashMap<K, V>
+{
+    fn decode(reader: &mut Reader, tag: u8, require: bool) -> crate::Result<Self> {
+        let size = reader.read_map_begin(tag, require)?;
+        let cap = (size as usize).min(reader.remaining() / 2);
+        let mut map = std::collections::HashMap::with_capacity(cap);
+        for _ in 0..size {
+            let k = K::decode(reader, 0, true)?;
+            let v = V::decode(reader, 1, true)?;
+            map.insert(k, v);
+        }
+        Ok(map)
     }
 }
 

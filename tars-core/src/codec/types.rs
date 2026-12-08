@@ -104,6 +104,22 @@ impl Head {
     }
 }
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Runtime-configurable maximum Tars package length (defaults to 10 MiB, matching TarsGo `setting.go:122`).
+static MAX_PACKAGE_LEN: AtomicUsize = AtomicUsize::new(crate::consts::DEFAULT_MAX_PACKAGE_LENGTH);
+
+/// Return the current maximum Tars package length in bytes (default: 10 MiB).
+pub fn max_package_length() -> usize {
+    MAX_PACKAGE_LEN.load(Ordering::Relaxed)
+}
+
+/// Configure the maximum Tars package length in bytes at runtime
+/// (matching TarsGo `protocol.SetMaxPackageLength`).
+pub fn set_max_package_length(len: usize) {
+    MAX_PACKAGE_LEN.store(len, Ordering::Relaxed);
+}
+
 /// Package parse result
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageStatus {
@@ -124,7 +140,7 @@ pub fn parse_package(data: &[u8]) -> (usize, PackageStatus) {
 
     let header_len = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
 
-    if header_len < 4 || header_len > crate::consts::MAX_PACKAGE_LENGTH as usize {
+    if header_len < 4 || header_len > max_package_length() {
         return (0, PackageStatus::Error);
     }
 
