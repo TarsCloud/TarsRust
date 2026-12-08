@@ -502,14 +502,31 @@ func (p *Parser) parseEnum() error {
 
 		if p.check(lexer.TOKEN_EQUALS) {
 			p.advance()
-			if !p.check(lexer.TOKEN_INTEGER) {
-				return p.error("expected integer value for enum member")
+			if p.check(lexer.TOKEN_INTEGER) {
+				val, _ := strconv.ParseInt(p.current().Value, 0, 64)
+				p.advance()
+				member.HasValue = true
+				member.Value = val
+				nextValue = val + 1
+			} else if p.check(lexer.TOKEN_IDENTIFIER) {
+				refName := p.current().Value
+				p.advance()
+				found := false
+				for _, prev := range e.Members {
+					if prev.Name == refName {
+						member.HasValue = true
+						member.Value = prev.Value
+						nextValue = prev.Value + 1
+						found = true
+						break
+					}
+				}
+				if !found {
+					return p.error("unknown enum member reference: %s", refName)
+				}
+			} else {
+				return p.error("expected integer value or enum member for enum value")
 			}
-			val, _ := strconv.ParseInt(p.current().Value, 0, 64)
-			p.advance()
-			member.HasValue = true
-			member.Value = val
-			nextValue = val + 1
 		} else {
 			member.HasValue = true
 			member.Value = nextValue
