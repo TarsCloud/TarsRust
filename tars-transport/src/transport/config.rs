@@ -29,7 +29,7 @@ impl Default for TarsClientConfig {
             proto: "tcp".to_string(),
             queue_len: 10000,
             idle_timeout: Duration::from_secs(600),
-            read_timeout: Duration::from_secs(3),
+            read_timeout: Duration::from_millis(100),
             write_timeout: Duration::from_secs(3),
             dial_timeout: Duration::from_secs(3),
             tls_config: None,
@@ -90,6 +90,12 @@ impl TarsClientConfig {
         self
     }
 
+    /// Set TLS configuration
+    pub fn with_tls_config(mut self, tls_config: Arc<rustls::ClientConfig>) -> Self {
+        self.tls_config = Some(tls_config);
+        self
+    }
+
     /// Check if TCP
     pub fn is_tcp(&self) -> bool {
         self.proto == "tcp"
@@ -115,23 +121,25 @@ pub struct TarsServerConfig {
     pub address: String,
     /// Max concurrent connections (0 = unlimited)
     pub max_conn: i32,
-    /// Max concurrent invokes
+    /// Max concurrent invokes (0 = unlimited)
     pub max_invoke: i32,
-    /// Accept timeout
+    /// Accept timeout (0 = no deadline)
     pub accept_timeout: Duration,
-    /// Read timeout
+    /// Read timeout (0 = no deadline)
     pub read_timeout: Duration,
-    /// Write timeout
+    /// Write timeout (0 = no deadline)
     pub write_timeout: Duration,
-    /// Handle timeout
+    /// Handle timeout (0 = no deadline)
     pub handle_timeout: Duration,
-    /// Idle connection timeout
+    /// Idle connection timeout (0 = disabled)
     pub idle_timeout: Duration,
+    /// Graceful shutdown timeout
+    pub gracedown_timeout: Duration,
     /// Queue capacity
     pub queue_cap: usize,
-    /// TCP read buffer size
+    /// TCP read buffer size (bytes; 0 = OS default)
     pub tcp_read_buffer: usize,
-    /// TCP write buffer size
+    /// TCP write buffer size (bytes; 0 = OS default)
     pub tcp_write_buffer: usize,
     /// TCP no delay
     pub tcp_no_delay: bool,
@@ -145,15 +153,16 @@ impl Default for TarsServerConfig {
             proto: "tcp".to_string(),
             address: "0.0.0.0:10000".to_string(),
             max_conn: 10000,
-            max_invoke: 200000,
-            accept_timeout: Duration::from_secs(10),
-            read_timeout: Duration::from_secs(60),
-            write_timeout: Duration::from_secs(60),
-            handle_timeout: Duration::from_secs(60),
+            max_invoke: 0,
+            accept_timeout: Duration::from_millis(500),
+            read_timeout: Duration::ZERO,
+            write_timeout: Duration::ZERO,
+            handle_timeout: Duration::ZERO,
             idle_timeout: Duration::from_secs(600),
-            queue_cap: 10000,
-            tcp_read_buffer: 128 * 1024,
-            tcp_write_buffer: 128 * 1024,
+            gracedown_timeout: Duration::from_secs(60),
+            queue_cap: 10_000_000,
+            tcp_read_buffer: 128 * 1024 * 1024,
+            tcp_write_buffer: 128 * 1024 * 1024,
             tcp_no_delay: false,
             tls_config: None,
         }
@@ -230,15 +239,39 @@ impl TarsServerConfig {
         self
     }
 
+    /// Set graceful shutdown timeout
+    pub fn with_gracedown_timeout(mut self, timeout: Duration) -> Self {
+        self.gracedown_timeout = timeout;
+        self
+    }
+
     /// Set queue capacity
     pub fn with_queue_cap(mut self, cap: usize) -> Self {
         self.queue_cap = cap;
         self
     }
 
+    /// Set TCP read buffer size
+    pub fn with_tcp_read_buffer(mut self, size: usize) -> Self {
+        self.tcp_read_buffer = size;
+        self
+    }
+
+    /// Set TCP write buffer size
+    pub fn with_tcp_write_buffer(mut self, size: usize) -> Self {
+        self.tcp_write_buffer = size;
+        self
+    }
+
     /// Set TCP no delay
     pub fn with_tcp_no_delay(mut self, no_delay: bool) -> Self {
         self.tcp_no_delay = no_delay;
+        self
+    }
+
+    /// Set TLS configuration
+    pub fn with_tls_config(mut self, tls_config: Arc<rustls::ServerConfig>) -> Self {
+        self.tls_config = Some(tls_config);
         self
     }
 

@@ -1,16 +1,28 @@
 //! # Filter Module
 //!
-//! Request filter/middleware support for client and server.
+//! Request filter/middleware support for client and server, aligned with `TarsGo/tars/filter.go`.
 
+use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tars_core::{Context, Result};
+use parking_lot::RwLock;
+use tars_core::{Context, Result, TarsError};
 use tars_protocol::{RequestPacket, ResponsePacket};
 
+/// Return current Unix epoch timestamp in milliseconds.
+#[inline]
+pub(crate) fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Message for filter chain
+#[derive(Clone)]
 pub struct Message {
     /// Request packet
     pub req: RequestPacket,
@@ -20,9 +32,9 @@ pub struct Message {
     begin_instant: Instant,
     /// End instant (monotonic)
     end_instant: Option<Instant>,
-    /// Begin time (unix ms, populated lazily or on demand)
+    /// Begin time (Unix epoch milliseconds)
     pub begin_time: i64,
-    /// End time (unix ms)
+    /// End time (Unix epoch milliseconds, 0 until `finish()` is called)
     pub end_time: i64,
     /// Status code
     pub status: i32,
@@ -47,7 +59,7 @@ impl Message {
             resp: None,
             begin_instant: Instant::now(),
             end_instant: None,
-            begin_time: 0,
+            begin_time: now_unix_ms(),
             end_time: 0,
             status: 0,
             hash_code: 0,
@@ -63,17 +75,24 @@ impl Message {
         }
     }
 
+    /// Record completion time in both monotonic instant and Unix epoch milliseconds.
     pub fn finish(&mut self) {
         let now = Instant::now();
         self.end_instant = Some(now);
-        self.end_time = self.elapsed_ms();
+        self.end_time = now_unix_ms().max(self.begin_time);
     }
 
+    /// Elapsed duration in milliseconds (using monotonic clock).
     pub fn elapsed_ms(&self) -> i64 {
         match self.end_instant {
             Some(end) => end.saturating_duration_since(self.begin_instant).as_millis() as i64,
             None => self.begin_instant.elapsed().as_millis() as i64,
         }
+    }
+
+    /// Alias for `elapsed_ms()` matching TarsGo `Message.Cost()`.
+    pub fn cost(&self) -> i64 {
+        self.elapsed_ms()
     }
 }
 
@@ -113,9 +132,47 @@ pub type ClientFilter = Arc<
 /// Client filter middleware
 pub type ClientFilterMiddleware = Arc<dyn Fn(ClientFilter) -> ClientFilter + Send + Sync>;
 
+/// Server dispatch reporter for logging/observing decoded request args, response args,
+/// and return values (matching `TarsGo/tars/filter.go:14`).
+pub type DispatchReporter = Arc<
+    dyn Fn(
+            &Context,
+            &[Arc<dyn Any + Send + Sync>],
+            &[Arc<dyn Any + Send + Sync>],
+            &[Arc<dyn Any + Send + Sync>],
+        ) + Send
+        + Sync,
+>;
+
+static GLOBAL_DISPATCH_REPORTER: OnceLock<RwLock<Option<DispatchReporter>>> = OnceLock::new();
+
+fn global_dispatch_reporter() -> &'static RwLock<Option<DispatchReporter>> {
+    GLOBAL_DISPATCH_REPORTER.get_or_init(|| RwLock::new(None))
+}
+
+/// Register the global server dispatch reporter (matching `TarsGo/tars/filter.go:116`).
+pub fn register_dispatch_reporter(reporter: DispatchReporter) {
+    *global_dispatch_reporter().write() = Some(reporter);
+}
+
+/// Get the global server dispatch reporter (matching `TarsGo/tars/filter.go:121`).
+pub fn get_dispatch_reporter() -> Option<DispatchReporter> {
+    global_dispatch_reporter().read().clone()
+}
+
+/// Clear the global server dispatch reporter.
+pub fn clear_dispatch_reporter() {
+    *global_dispatch_reporter().write() = None;
+}
+
 /// Server dispatch function type
 pub type DispatchFn = Arc<
-    dyn Fn(Context, Arc<dyn std::any::Any + Send + Sync>, RequestPacket, bool) -> Pin<Box<dyn Future<Output = Result<ResponsePacket>> + Send>>
+    dyn Fn(
+            Context,
+            Arc<dyn Any + Send + Sync>,
+            RequestPacket,
+            bool,
+        ) -> Pin<Box<dyn Future<Output = Result<ResponsePacket>> + Send>>
         + Send
         + Sync,
 >;
@@ -125,7 +182,7 @@ pub type ServerFilter = Arc<
     dyn Fn(
             Context,
             DispatchFn,
-            Arc<dyn std::any::Any + Send + Sync>,
+            Arc<dyn Any + Send + Sync>,
             RequestPacket,
             bool,
         ) -> Pin<Box<dyn Future<Output = Result<ResponsePacket>> + Send>>
@@ -135,6 +192,16 @@ pub type ServerFilter = Arc<
 
 /// Server filter middleware
 pub type ServerFilterMiddleware = Arc<dyn Fn(ServerFilter) -> ServerFilter + Send + Sync>;
+
+/// Extract an error code suitable for `ResponsePacket::i_ret` / `Message::status`.
+fn status_from_error(err: &TarsError) -> i32 {
+    match err {
+        TarsError::ServerError { code, .. } => *code,
+        TarsError::Timeout(_) => tars_core::consts::TARS_INVOKE_TIMEOUT,
+        TarsError::Codec(_) => tars_core::consts::TARS_SERVER_DECODE_ERR,
+        _ => 1,
+    }
+}
 
 /// Filter chain management
 #[derive(Default)]
@@ -155,6 +222,8 @@ pub struct Filters {
     pub post_server_filters: Vec<ServerFilter>,
     /// Server filter middlewares
     pub server_middlewares: Vec<ServerFilterMiddleware>,
+    /// Optional server dispatch reporter
+    pub dispatch_reporter: Option<DispatchReporter>,
 }
 
 impl Filters {
@@ -176,6 +245,18 @@ impl Filters {
             || !self.pre_server_filters.is_empty()
             || !self.post_server_filters.is_empty()
             || !self.server_middlewares.is_empty()
+    }
+
+    /// Register server dispatch reporter on this `Filters` instance.
+    pub fn register_dispatch_reporter(&mut self, reporter: DispatchReporter) {
+        self.dispatch_reporter = Some(reporter);
+    }
+
+    /// Get server dispatch reporter from this `Filters` instance (or global fallback).
+    pub fn dispatch_reporter(&self) -> Option<DispatchReporter> {
+        self.dispatch_reporter
+            .clone()
+            .or_else(get_dispatch_reporter)
     }
 
     /// Register client filter (legacy)
@@ -218,24 +299,70 @@ impl Filters {
         self.server_middlewares.push(middleware);
     }
 
-    /// Build middleware chain for client (composes pre -> middlewares -> legacy -> invoke -> post)
+    /// Build middleware chain for client (composes `pre -> middlewares -> legacy -> invoke -> post`).
+    ///
+    /// Post-invoke filters execute in **registration order** (`post[0] -> post[1] -> ... -> post[n-1]`)
+    /// and still run even if the underlying `invoke` returns an error (preserving the original error),
+    /// matching `TarsGo/tars/servant.go:200-205`.
     pub fn build_client_filter(&self, invoke: InvokeFn) -> ClientFilter {
         let mut current: ClientFilter = Arc::new(move |ctx, msg, _invoke, timeout| {
             let invoke = Arc::clone(&invoke);
             Box::pin(async move { invoke(ctx, msg, timeout).await })
         });
 
-        // Wrap post-invoke filters (run after inner invoke returns)
-        for post in self.post_client_filters.iter().rev() {
-            let post = Arc::clone(post);
+        // Wrap post-invoke filters to execute in registration order (post[0] -> post[1] -> ...),
+        // even when the inner invoke returns an error.
+        if !self.post_client_filters.is_empty() {
+            let post_filters: Arc<Vec<ClientFilter>> = Arc::new(self.post_client_filters.clone());
             let next = Arc::clone(&current);
             current = Arc::new(move |ctx, msg, invoke_fn, timeout| {
-                let post = Arc::clone(&post);
+                let post_filters = Arc::clone(&post_filters);
                 let next = Arc::clone(&next);
                 Box::pin(async move {
-                    let msg = next(ctx.clone(), msg, Arc::clone(&invoke_fn), timeout).await?;
-                    let passthrough: InvokeFn = Arc::new(|_c, m, _t| Box::pin(async move { Ok(m) }));
-                    post(ctx, msg, passthrough, timeout).await
+                    let msg_snapshot = msg.clone();
+                    match next(ctx.clone(), msg, invoke_fn, timeout).await {
+                        Ok(mut out_msg) => {
+                            for (idx, post) in post_filters.iter().enumerate() {
+                                let saved = out_msg.clone();
+                                let passthrough: InvokeFn =
+                                    Arc::new(|_c, m, _t| Box::pin(async move { Ok(m) }));
+                                match post(ctx.clone(), out_msg, passthrough, timeout).await {
+                                    Ok(updated) => out_msg = updated,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "Post client filter error, no: {}, err: {}",
+                                            idx,
+                                            e
+                                        );
+                                        out_msg = saved;
+                                    }
+                                }
+                            }
+                            Ok(out_msg)
+                        }
+                        Err(orig_err) => {
+                            let mut err_msg = msg_snapshot;
+                            err_msg.status = status_from_error(&orig_err);
+                            err_msg.finish();
+                            for (idx, post) in post_filters.iter().enumerate() {
+                                let saved = err_msg.clone();
+                                let passthrough: InvokeFn =
+                                    Arc::new(|_c, m, _t| Box::pin(async move { Ok(m) }));
+                                match post(ctx.clone(), err_msg, passthrough, timeout).await {
+                                    Ok(updated) => err_msg = updated,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "Post client filter error, no: {}, err: {}",
+                                            idx,
+                                            e
+                                        );
+                                        err_msg = saved;
+                                    }
+                                }
+                            }
+                            Err(orig_err)
+                        }
+                    }
                 })
             });
         }
@@ -256,12 +383,12 @@ impl Filters {
             });
         }
 
-        // Apply middlewares from last to first
+        // Apply middlewares from last to first so mw[0] is outermost
         for middleware in self.client_middlewares.iter().rev() {
             current = middleware(current);
         }
 
-        // Wrap pre-invoke filters (run before middlewares/invoke)
+        // Wrap pre-invoke filters from last to first so pre[0] runs first
         for pre in self.pre_client_filters.iter().rev() {
             let pre = Arc::clone(pre);
             let next = Arc::clone(&current);
@@ -280,26 +407,93 @@ impl Filters {
         current
     }
 
-    /// Build middleware chain for server (composes pre -> middlewares -> legacy -> dispatch -> post)
+    /// Build middleware chain for server (composes `pre -> middlewares -> legacy -> dispatch -> post`).
+    ///
+    /// Post-invoke filters execute in **registration order** (`post[0] -> post[1] -> ... -> post[n-1]`)
+    /// and still run even if `dispatch` returns an error (preserving the original error),
+    /// matching `TarsGo/tars/tarsprotocol.go:129-134`.
     pub fn build_server_filter(&self, dispatch: DispatchFn) -> ServerFilter {
         let mut current: ServerFilter = Arc::new(move |ctx, _dispatch, imp, req, with_ctx| {
             let dispatch = Arc::clone(&dispatch);
             Box::pin(async move { dispatch(ctx, imp, req, with_ctx).await })
         });
 
-        for post in self.post_server_filters.iter().rev() {
-            let post = Arc::clone(post);
+        // Wrap post-invoke filters to execute in registration order (post[0] -> post[1] -> ...),
+        // even when dispatch returns an error.
+        if !self.post_server_filters.is_empty() {
+            let post_filters: Arc<Vec<ServerFilter>> = Arc::new(self.post_server_filters.clone());
             let next = Arc::clone(&current);
             current = Arc::new(move |ctx, disp, imp, req, with_ctx| {
-                let post = Arc::clone(&post);
+                let post_filters = Arc::clone(&post_filters);
                 let next = Arc::clone(&next);
                 Box::pin(async move {
-                    let resp = next(ctx.clone(), disp, Arc::clone(&imp), req.clone(), with_ctx).await?;
-                    let passthrough: DispatchFn = Arc::new(move |_c, _i, _r, _w| {
-                        let resp = resp.clone();
-                        Box::pin(async move { Ok(resp) })
-                    });
-                    post(ctx, passthrough, imp, req, with_ctx).await
+                    match next(ctx.clone(), disp, Arc::clone(&imp), req.clone(), with_ctx).await {
+                        Ok(mut resp) => {
+                            for (idx, post) in post_filters.iter().enumerate() {
+                                let saved = resp.clone();
+                                let resp_for_pass = resp.clone();
+                                let passthrough: DispatchFn = Arc::new(move |_c, _i, _r, _w| {
+                                    let r = resp_for_pass.clone();
+                                    Box::pin(async move { Ok(r) })
+                                });
+                                match post(
+                                    ctx.clone(),
+                                    passthrough,
+                                    Arc::clone(&imp),
+                                    req.clone(),
+                                    with_ctx,
+                                )
+                                .await
+                                {
+                                    Ok(updated) => resp = updated,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "Post server filter error, no: {}, err: {}",
+                                            idx,
+                                            e
+                                        );
+                                        resp = saved;
+                                    }
+                                }
+                            }
+                            Ok(resp)
+                        }
+                        Err(orig_err) => {
+                            let mut err_resp = ResponsePacket::error(
+                                req.i_request_id,
+                                status_from_error(&orig_err),
+                                &orig_err.to_string(),
+                            );
+                            for (idx, post) in post_filters.iter().enumerate() {
+                                let saved = err_resp.clone();
+                                let resp_for_pass = err_resp.clone();
+                                let passthrough: DispatchFn = Arc::new(move |_c, _i, _r, _w| {
+                                    let r = resp_for_pass.clone();
+                                    Box::pin(async move { Ok(r) })
+                                });
+                                match post(
+                                    ctx.clone(),
+                                    passthrough,
+                                    Arc::clone(&imp),
+                                    req.clone(),
+                                    with_ctx,
+                                )
+                                .await
+                                {
+                                    Ok(updated) => err_resp = updated,
+                                    Err(e) => {
+                                        tracing::error!(
+                                            "Post server filter error, no: {}, err: {}",
+                                            idx,
+                                            e
+                                        );
+                                        err_resp = saved;
+                                    }
+                                }
+                            }
+                            Err(orig_err)
+                        }
+                    }
                 })
             });
         }
@@ -377,15 +571,20 @@ pub fn logging_middleware() -> ClientFilterMiddleware {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Mutex;
 
     #[test]
-    fn test_message() {
+    fn test_message_unix_epoch_timestamps() {
+        let before = now_unix_ms();
         let mut msg = Message::new();
+        assert!(msg.begin_time >= before && msg.begin_time > 1_500_000_000_000);
         assert_eq!(msg.end_time, 0);
 
+        std::thread::sleep(Duration::from_millis(5));
         msg.finish();
-        assert!(msg.elapsed_ms() >= 0);
-        assert_eq!(msg.end_time, msg.elapsed_ms());
+        assert!(msg.end_time >= msg.begin_time);
+        assert!(msg.end_time > 1_500_000_000_000);
+        assert!(msg.elapsed_ms() >= 4);
     }
 
     #[test]
@@ -393,5 +592,170 @@ mod tests {
         let mut filters = Filters::new();
         filters.use_client_middleware(logging_middleware());
         assert_eq!(filters.client_middlewares.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_post_client_filter_registration_order_and_on_error() {
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut filters = Filters::new();
+
+        for label in ["pre0", "pre1"] {
+            let log = Arc::clone(&log);
+            filters.register_pre_client_filter(Arc::new(move |ctx, msg, invoke, timeout| {
+                let log = Arc::clone(&log);
+                Box::pin(async move {
+                    log.lock().push(label);
+                    invoke(ctx, msg, timeout).await
+                })
+            }));
+        }
+        for label in ["post0", "post1", "post2"] {
+            let log = Arc::clone(&log);
+            filters.register_post_client_filter(Arc::new(move |ctx, msg, invoke, timeout| {
+                let log = Arc::clone(&log);
+                Box::pin(async move {
+                    log.lock().push(label);
+                    invoke(ctx, msg, timeout).await
+                })
+            }));
+        }
+
+        // Success path
+        let log_ok = Arc::clone(&log);
+        let invoke_ok: InvokeFn = Arc::new(move |_ctx, mut msg, _t| {
+            let log_ok = Arc::clone(&log_ok);
+            Box::pin(async move {
+                log_ok.lock().push("invoke");
+                msg.finish();
+                Ok(msg)
+            })
+        });
+        let chain = filters.build_client_filter(Arc::clone(&invoke_ok));
+        let _ = chain(Context::new(), Message::new(), invoke_ok, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            *log.lock(),
+            vec!["pre0", "pre1", "invoke", "post0", "post1", "post2"]
+        );
+
+        // Error path: post filters must still execute in registration order and preserve original error
+        log.lock().clear();
+        let log_err = Arc::clone(&log);
+        let invoke_err: InvokeFn = Arc::new(move |_ctx, _msg, _t| {
+            let log_err = Arc::clone(&log_err);
+            Box::pin(async move {
+                log_err.lock().push("invoke_err");
+                Err(TarsError::Timeout(100))
+            })
+        });
+        let chain = filters.build_client_filter(Arc::clone(&invoke_err));
+        let err = chain(Context::new(), Message::new(), invoke_err, Duration::from_secs(1))
+            .await
+            .err()
+            .expect("expected error");
+        assert!(matches!(err, TarsError::Timeout(100)));
+        assert_eq!(
+            *log.lock(),
+            vec!["pre0", "pre1", "invoke_err", "post0", "post1", "post2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_post_server_filter_registration_order_and_on_error() {
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut filters = Filters::new();
+
+        for label in ["pre0", "pre1"] {
+            let log = Arc::clone(&log);
+            filters.register_pre_server_filter(Arc::new(move |ctx, disp, imp, req, wc| {
+                let log = Arc::clone(&log);
+                Box::pin(async move {
+                    log.lock().push(label);
+                    disp(ctx, imp, req, wc).await
+                })
+            }));
+        }
+        for label in ["post0", "post1", "post2"] {
+            let log = Arc::clone(&log);
+            filters.register_post_server_filter(Arc::new(move |ctx, disp, imp, req, wc| {
+                let log = Arc::clone(&log);
+                Box::pin(async move {
+                    log.lock().push(label);
+                    disp(ctx, imp, req, wc).await
+                })
+            }));
+        }
+
+        // Success path
+        let log_ok = Arc::clone(&log);
+        let dispatch_ok: DispatchFn = Arc::new(move |_ctx, _imp, req, _wc| {
+            let log_ok = Arc::clone(&log_ok);
+            Box::pin(async move {
+                log_ok.lock().push("dispatch");
+                Ok(ResponsePacket::success(req.i_request_id, vec![1, 2]))
+            })
+        });
+        let chain = filters.build_server_filter(Arc::clone(&dispatch_ok));
+        let resp = chain(
+            Context::new(),
+            dispatch_ok,
+            Arc::new(()),
+            RequestPacket::new(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.s_buffer, vec![1, 2]);
+        assert_eq!(
+            *log.lock(),
+            vec!["pre0", "pre1", "dispatch", "post0", "post1", "post2"]
+        );
+
+        // Error path
+        log.lock().clear();
+        let log_err = Arc::clone(&log);
+        let dispatch_err: DispatchFn = Arc::new(move |_ctx, _imp, _req, _wc| {
+            let log_err = Arc::clone(&log_err);
+            Box::pin(async move {
+                log_err.lock().push("dispatch_err");
+                Err(TarsError::Protocol("boom".into()))
+            })
+        });
+        let chain = filters.build_server_filter(Arc::clone(&dispatch_err));
+        let err = chain(
+            Context::new(),
+            dispatch_err,
+            Arc::new(()),
+            RequestPacket::new(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TarsError::Protocol(_)));
+        assert_eq!(
+            *log.lock(),
+            vec!["pre0", "pre1", "dispatch_err", "post0", "post1", "post2"]
+        );
+    }
+
+    #[test]
+    fn test_dispatch_reporter() {
+        let called = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&called);
+        let reporter: DispatchReporter = Arc::new(move |_ctx, req, rsp, ret| {
+            assert_eq!(req.len(), 1);
+            assert_eq!(rsp.len(), 1);
+            assert_eq!(ret.len(), 1);
+            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        let mut filters = Filters::new();
+        filters.register_dispatch_reporter(reporter);
+        let rep = filters.dispatch_reporter().unwrap();
+        let ctx = Context::new();
+        let a: Vec<Arc<dyn Any + Send + Sync>> = vec![Arc::new(42i32)];
+        rep(&ctx, &a, &a, &a);
+        assert_eq!(called.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

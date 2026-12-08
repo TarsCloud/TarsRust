@@ -13,15 +13,24 @@ mod client;
 mod server;
 mod config;
 mod simple_client;
+mod pem_decrypt;
+pub mod grace;
 pub mod tls;
 
 pub use client::TarsClient;
 pub use server::TarsServer;
 pub use config::{TarsClientConfig, TarsServerConfig};
 pub use simple_client::{SimpleTarsClient, AsyncSimpleTarsClient};
+pub use grace::{
+    create_tcp_listener, create_udp_socket, get_all_listen_fds, grace_restart,
+    grace_signal_handler, inherit_fd_key, inherit_fds, is_grace_restart, notify_parent_shutdown,
+    register_listen_fd, signal_usr2, unregister_listen_fd, GRACE_RESTART_ENV, INHERIT_FD_PREFIX,
+};
 pub use tls::{
-    load_certs, load_private_key,
+    load_certs, load_certs_from_pem, load_private_key, load_private_key_from_pem,
+    load_private_key_with_password, decrypt_pem_data,
     create_client_config, create_client_config_with_native_roots,
+    create_client_tls_config, create_server_tls_config,
     create_mtls_client_config, create_server_config, create_mtls_server_config,
     create_tls_connector, create_tls_acceptor, parse_server_name,
 };
