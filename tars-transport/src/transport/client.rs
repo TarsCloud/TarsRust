@@ -10,19 +10,19 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use parking_lot::Mutex;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Notify};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 
-use tars_core::codec::PackageStatus;
+use tars_core::codec::{PackageStatus, PacketBuf};
 use tars_core::{Result, TarsError};
 
 use super::grace::apply_tcp_socket_options;
 use super::tls::parse_server_name;
-use super::{ClientProtocol, TarsClientConfig};
+use super::{write_packet_batch, ClientProtocol, TarsClientConfig, MAX_PACKET_BATCH};
 
 /// Initial and maximum reconnect backoff durations
 const INITIAL_RECONNECT_BACKOFF_MS: u64 = 50;
@@ -34,7 +34,7 @@ const MAX_SEND_RETRY: u8 = 1;
 
 /// Message to be sent
 struct SendMessage {
-    data: Vec<u8>,
+    data: PacketBuf,
     retry: u8,
     oneway: bool,
 }
@@ -154,15 +154,25 @@ impl TarsClient {
     /// Send a request to the remote endpoint (expects a response; `invoke_num` is decremented
     /// when a `PackageStatus::Full` response is received or via `dec_invoke_num()`).
     pub async fn send(&self, data: Vec<u8>) -> Result<()> {
+        self.send_internal(PacketBuf::from(data), false).await
+    }
+
+    /// Send a zero-copy [`PacketBuf`] request to the remote endpoint.
+    pub async fn send_packet(&self, data: PacketBuf) -> Result<()> {
         self.send_internal(data, false).await
     }
 
     /// Send a one-way request (no response expected; `invoke_num` is decremented once written).
     pub async fn send_oneway(&self, data: Vec<u8>) -> Result<()> {
+        self.send_internal(PacketBuf::from(data), true).await
+    }
+
+    /// Send a zero-copy [`PacketBuf`] one-way request.
+    pub async fn send_oneway_packet(&self, data: PacketBuf) -> Result<()> {
         self.send_internal(data, true).await
     }
 
-    async fn send_internal(&self, data: Vec<u8>, oneway: bool) -> Result<()> {
+    async fn send_internal(&self, data: PacketBuf, oneway: bool) -> Result<()> {
         if self.closed.load(Ordering::Acquire) || self.draining.load(Ordering::Acquire) {
             return Err(TarsError::ConnectionClosed);
         }
@@ -613,7 +623,7 @@ impl TarsClient {
         }
     }
 
-    /// Write a single message on a stream transport (TCP/TLS).
+    /// Write a single message on a stream transport (TCP/TLS) using scatter-gather `writev`.
     ///
     /// Does NOT decrement `invoke_num` for normal requests (decrement happens when
     /// `PackageStatus::Full` response arrives). Decrements `invoke_num` on write success
@@ -627,7 +637,8 @@ impl TarsClient {
         let write_timeout = self.config.write_timeout;
         *self.last_activity.lock() = Instant::now();
 
-        match optional_timeout(write_timeout, write_half.write_all(&msg.data)).await {
+        let mut single = [msg.data.clone()];
+        match optional_timeout(write_timeout, write_packet_batch(write_half, &mut single)).await {
             Ok(Ok(())) => {
                 if msg.oneway {
                     self.dec_invoke_num();
@@ -644,6 +655,71 @@ impl TarsClient {
             Err(_) => {
                 error!("Write timeout to {}", self.address);
                 self.requeue_failed_message(msg);
+                Err(TarsError::Timeout(write_timeout.as_millis() as u64))
+            }
+        }
+    }
+
+    /// Write a batch of ready messages on a stream transport in one `write_vectored` (`writev`)
+    /// call. On write error/timeout, accounts for all messages cleanly and requeues the first
+    /// message into `send_fail_queue`.
+    async fn write_stream_batch<W: AsyncWrite + Unpin>(
+        &self,
+        write_half: &mut W,
+        mut msgs: Vec<SendMessage>,
+        conn_sent: &AtomicI32,
+    ) -> Result<()> {
+        if msgs.len() == 1 {
+            return self
+                .write_stream_message(write_half, msgs.pop().unwrap(), conn_sent)
+                .await;
+        }
+
+        let write_timeout = self.config.write_timeout;
+        *self.last_activity.lock() = Instant::now();
+
+        let mut bufs: Vec<PacketBuf> = msgs.iter().map(|m| m.data.clone()).collect();
+        match optional_timeout(write_timeout, write_packet_batch(write_half, &mut bufs)).await {
+            Ok(Ok(())) => {
+                let mut normal_sent = 0i32;
+                let mut oneway_sent = 0i32;
+                for m in msgs {
+                    if m.oneway {
+                        oneway_sent += 1;
+                    } else {
+                        normal_sent += 1;
+                    }
+                }
+                if oneway_sent > 0 {
+                    self.dec_invoke_num_by(oneway_sent);
+                }
+                if normal_sent > 0 {
+                    conn_sent.fetch_add(normal_sent, Ordering::AcqRel);
+                }
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                error!("Batched write error to {}: {}", self.address, e);
+                let mut iter = msgs.into_iter();
+                if let Some(first) = iter.next() {
+                    self.requeue_failed_message(first);
+                }
+                let remaining = iter.count() as i32;
+                if remaining > 0 {
+                    self.dec_invoke_num_by(remaining);
+                }
+                Err(TarsError::Transport(e))
+            }
+            Err(_) => {
+                error!("Batched write timeout to {}", self.address);
+                let mut iter = msgs.into_iter();
+                if let Some(first) = iter.next() {
+                    self.requeue_failed_message(first);
+                }
+                let remaining = iter.count() as i32;
+                if remaining > 0 {
+                    self.dec_invoke_num_by(remaining);
+                }
                 Err(TarsError::Timeout(write_timeout.as_millis() as u64))
             }
         }
@@ -696,11 +772,11 @@ impl TarsClient {
                                 client_for_read.protocol.parse_package(&accumulated);
                             match status {
                                 PackageStatus::Full => {
-                                    let pkg = accumulated.split_to(pkg_len).to_vec();
+                                    let pkg = accumulated.split_to(pkg_len).freeze();
                                     // Decrement invoke_num on PackageFull (matching tarsclient.go:248)
                                     saturating_dec(&conn_sent_for_read, 1);
                                     client_for_read.dec_invoke_num();
-                                    client_for_read.protocol.recv(pkg);
+                                    client_for_read.protocol.recv_bytes(pkg);
                                 }
                                 PackageStatus::Less => break,
                                 PackageStatus::Error => {
@@ -773,8 +849,16 @@ impl TarsClient {
                 }
                 maybe_msg = send_rx.recv() => {
                     match maybe_msg {
-                        Some(msg) => {
-                            if let Err(e) = self.write_stream_message(&mut write_half, msg, &conn_sent).await {
+                        Some(first) => {
+                            let mut batch = Vec::with_capacity(MAX_PACKET_BATCH);
+                            batch.push(first);
+                            while batch.len() < MAX_PACKET_BATCH {
+                                match send_rx.try_recv() {
+                                    Ok(next) => batch.push(next),
+                                    Err(_) => break,
+                                }
+                            }
+                            if let Err(e) = self.write_stream_batch(&mut write_half, batch, &conn_sent).await {
                                 break Err(e);
                             }
                         }
@@ -810,7 +894,8 @@ impl TarsClient {
     ) -> Result<()> {
         let write_timeout = self.config.write_timeout;
         *self.last_activity.lock() = Instant::now();
-        match optional_timeout(write_timeout, sock.send(&msg.data)).await {
+        let bytes = msg.data.to_bytes();
+        match optional_timeout(write_timeout, sock.send(&bytes)).await {
             Ok(Ok(_)) => {
                 if msg.oneway {
                     self.dec_invoke_num();

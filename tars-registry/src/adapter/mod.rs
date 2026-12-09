@@ -358,7 +358,7 @@ impl AdapterProxy {
 
         let data = {
             let proto = self.shared.protocol.read();
-            proto.request_pack(req)?
+            proto.request_pack_packet(req)?
         };
 
         let (client_id, client) = {
@@ -366,11 +366,11 @@ impl AdapterProxy {
             (guard.0, Arc::clone(&guard.1))
         };
         if req.c_packet_type == consts::TARS_ONEWAY {
-            client.send_oneway(data).await?;
+            client.send_oneway_packet(data).await?;
             return Ok(());
         }
 
-        client.send(data).await?;
+        client.send_packet(data).await?;
 
         // Mark pending response as sent on this exact client so timeout/cancellation
         // cleanup in `unregister_response` and `on_disconnect` act on the exact owning client.
@@ -387,10 +387,10 @@ impl AdapterProxy {
         self.send_count.fetch_add(1, Ordering::Relaxed);
         let data = {
             let proto = self.shared.protocol.read();
-            proto.request_pack(req)?
+            proto.request_pack_packet(req)?
         };
         let client = self.client();
-        client.send_oneway(data).await
+        client.send_oneway_packet(data).await
     }
 
     /// Register response channel
@@ -617,13 +617,9 @@ struct AdapterProtocolHandler {
     protocol: Arc<RwLock<Arc<dyn Protocol>>>,
 }
 
-impl ClientProtocol for AdapterProtocolHandler {
-    fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
-        self.protocol.read().parse_package(buff)
-    }
-
-    fn recv(&self, pkg: Vec<u8>) {
-        let resp = match self.protocol.read().response_unpack(&pkg) {
+impl AdapterProtocolHandler {
+    fn recv_slice(&self, pkg: &[u8]) {
+        let resp = match self.protocol.read().response_unpack(pkg) {
             Ok(r) => r,
             Err(e) => {
                 debug!("Failed to decode response: {}", e);
@@ -647,6 +643,20 @@ impl ClientProtocol for AdapterProtocolHandler {
                 let _ = pending.tx.send(resp);
             }
         }
+    }
+}
+
+impl ClientProtocol for AdapterProtocolHandler {
+    fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
+        self.protocol.read().parse_package(buff)
+    }
+
+    fn recv(&self, pkg: Vec<u8>) {
+        self.recv_slice(&pkg);
+    }
+
+    fn recv_bytes(&self, pkg: bytes::Bytes) {
+        self.recv_slice(&pkg);
     }
 
     fn on_disconnect(&self) {

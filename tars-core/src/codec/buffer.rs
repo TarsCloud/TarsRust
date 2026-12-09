@@ -1,8 +1,187 @@
 //! Buffer for writing Tars encoded data
 
-use bytes::{BufMut, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
+use std::io::IoSlice;
 use crate::Result;
 use super::types::TarsType;
+
+/// Payload size threshold (in bytes) above which `RequestPacket` / `ResponsePacket`
+/// switch from single contiguous buffer encoding to 3-segment zero-copy scatter-gather
+/// (`PacketBuf::Composite { head, body, tail }` + `writev`), inspired by Google's
+/// `grpc_slice_buffer` / `absl::Cord` and Netty's `CompositeByteBuf`.
+pub const ZERO_COPY_BODY_THRESHOLD: usize = 4096;
+
+/// Zero-copy packet buffer supporting both single contiguous small frames and
+/// multi-segment scatter-gather large frames (`head + body + tail`) without
+/// copying large payload buffers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PacketBuf {
+    /// Small / contiguous packet stored in a single `Bytes` buffer.
+    Single(Bytes),
+    /// Large packet composed logically of 3 segments (`head`, `body`, `tail`)
+    /// written in a single `writev` / `write_vectored` syscall without copying `body`.
+    Composite {
+        /// 4-byte length prefix + fields before `s_buffer` + `SimpleList` header/length.
+        head: Bytes,
+        /// Zero-copy reference to the business payload (`s_buffer`).
+        body: Bytes,
+        /// Fields following `s_buffer` (`i_timeout`/`context`/`status` or `status`/`s_result_desc`/`context`).
+        tail: Bytes,
+    },
+}
+
+impl Default for PacketBuf {
+    fn default() -> Self {
+        Self::Single(Bytes::new())
+    }
+}
+
+impl PacketBuf {
+    /// Create an empty `PacketBuf`.
+    #[inline]
+    pub fn empty() -> Self {
+        Self::Single(Bytes::new())
+    }
+
+    /// Create a single-segment `PacketBuf` from `Bytes`.
+    #[inline]
+    pub fn from_bytes(bytes: Bytes) -> Self {
+        Self::Single(bytes)
+    }
+
+    /// Create a 3-segment zero-copy composite `PacketBuf`.
+    #[inline]
+    pub fn composite(head: Bytes, body: Bytes, tail: Bytes) -> Self {
+        if body.is_empty() && tail.is_empty() {
+            Self::Single(head)
+        } else {
+            Self::Composite { head, body, tail }
+        }
+    }
+
+    /// Total wire length in bytes across all segments.
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Single(b) => b.len(),
+            Self::Composite { head, body, tail } => head.len() + body.len() + tail.len(),
+        }
+    }
+
+    /// Whether the total length is zero.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Number of non-empty byte segments.
+    #[inline]
+    pub fn segment_count(&self) -> usize {
+        match self {
+            Self::Single(b) => usize::from(!b.is_empty()),
+            Self::Composite { head, body, tail } => {
+                usize::from(!head.is_empty())
+                    + usize::from(!body.is_empty())
+                    + usize::from(!tail.is_empty())
+            }
+        }
+    }
+
+    /// Append all non-empty segments as `IoSlice`s for vectored I/O (`writev`).
+    #[inline]
+    pub fn push_io_slices<'a>(&'a self, out: &mut Vec<IoSlice<'a>>) {
+        match self {
+            Self::Single(b) => {
+                if !b.is_empty() {
+                    out.push(IoSlice::new(b));
+                }
+            }
+            Self::Composite { head, body, tail } => {
+                if !head.is_empty() {
+                    out.push(IoSlice::new(head));
+                }
+                if !body.is_empty() {
+                    out.push(IoSlice::new(body));
+                }
+                if !tail.is_empty() {
+                    out.push(IoSlice::new(tail));
+                }
+            }
+        }
+    }
+
+    /// Advance the buffer cursor by `n` bytes (used when `write_vectored` performs a partial write).
+    #[inline]
+    pub fn advance(&mut self, mut n: usize) {
+        if n == 0 {
+            return;
+        }
+        match self {
+            Self::Single(b) => {
+                let take = n.min(b.len());
+                let _ = b.split_to(take);
+            }
+            Self::Composite { head, body, tail } => {
+                if !head.is_empty() {
+                    let take = n.min(head.len());
+                    let _ = head.split_to(take);
+                    n -= take;
+                }
+                if n > 0 && !body.is_empty() {
+                    let take = n.min(body.len());
+                    let _ = body.split_to(take);
+                    n -= take;
+                }
+                if n > 0 && !tail.is_empty() {
+                    let take = n.min(tail.len());
+                    let _ = tail.split_to(take);
+                }
+            }
+        }
+    }
+
+    /// Flatten into a contiguous `Bytes` (zero-copy for `Single`).
+    pub fn to_bytes(&self) -> Bytes {
+        match self {
+            Self::Single(b) => b.clone(),
+            Self::Composite { head, body, tail } => {
+                let mut out = BytesMut::with_capacity(head.len() + body.len() + tail.len());
+                out.extend_from_slice(head);
+                out.extend_from_slice(body);
+                out.extend_from_slice(tail);
+                out.freeze()
+            }
+        }
+    }
+
+    /// Flatten into a contiguous `Vec<u8>`.
+    pub fn to_vec(&self) -> Vec<u8> {
+        match self {
+            Self::Single(b) => b.to_vec(),
+            Self::Composite { head, body, tail } => {
+                let mut out = Vec::with_capacity(head.len() + body.len() + tail.len());
+                out.extend_from_slice(head);
+                out.extend_from_slice(body);
+                out.extend_from_slice(tail);
+                out
+            }
+        }
+    }
+}
+
+impl From<Vec<u8>> for PacketBuf {
+    #[inline]
+    fn from(v: Vec<u8>) -> Self {
+        Self::Single(Bytes::from(v))
+    }
+}
+
+impl From<Bytes> for PacketBuf {
+    #[inline]
+    fn from(b: Bytes) -> Self {
+        Self::Single(b)
+    }
+}
 
 /// Buffer for writing Tars encoded data
 #[derive(Debug)]
@@ -39,6 +218,27 @@ impl Buffer {
         let mut buf = BytesMut::with_capacity(capacity.saturating_add(4));
         buf.put_u32(0);
         Self { buf }
+    }
+
+    /// Backfill the 4-byte length header reserved by [`with_length_prefix`](Self::with_length_prefix)
+    /// and return the finished packet as zero-copy `Bytes`.
+    pub fn finish_with_length_bytes(mut self) -> Bytes {
+        let total_len = self.buf.len() as u32;
+        self.buf[..4].copy_from_slice(&total_len.to_be_bytes());
+        self.buf.freeze()
+    }
+
+    /// Backfill the 4-byte length header with an explicit total length (used when composing
+    /// multi-segment `PacketBuf::Composite` packets) and return zero-copy `Bytes`.
+    pub fn finish_with_explicit_length_bytes(mut self, total_len: usize) -> Bytes {
+        let total_len = total_len as u32;
+        self.buf[..4].copy_from_slice(&total_len.to_be_bytes());
+        self.buf.freeze()
+    }
+
+    /// Consume the buffer and return zero-copy `Bytes`.
+    pub fn into_bytes(self) -> Bytes {
+        self.buf.freeze()
     }
 
     /// Backfill the 4-byte length header reserved by [`with_length_prefix`](Self::with_length_prefix)
@@ -198,6 +398,14 @@ impl Buffer {
         self.write_int32(data.len() as i32, 0)?;
         self.buf.extend_from_slice(data);
         Ok(())
+    }
+
+    /// Write only the `SimpleList` + `Byte(0)` + length header for a byte slice
+    /// without copying the payload bytes (for zero-copy `PacketBuf::Composite` assembly).
+    pub fn write_bytes_header(&mut self, len: usize, tag: u8) -> Result<()> {
+        self.write_head(TarsType::SimpleList, tag)?;
+        self.write_head(TarsType::Byte, 0)?;
+        self.write_int32(len as i32, 0)
     }
 
     /// Write bytes as vector of int8 (for compatibility with Go version)

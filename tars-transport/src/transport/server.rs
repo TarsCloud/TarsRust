@@ -17,14 +17,14 @@ use tokio::sync::{mpsc, Notify};
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
-use tars_core::codec::PackageStatus;
+use tars_core::codec::{PackageStatus, PacketBuf};
 use tars_core::{consts, Context, Result, TarsError};
 
 use crate::filter::now_unix_ms;
 use super::grace::{
     apply_tcp_socket_options, create_tcp_listener, create_udp_socket, unregister_listen_fd,
 };
-use super::{ServerProtocolHandler, TarsServerConfig};
+use super::{write_packet_batch, ServerProtocolHandler, TarsServerConfig, MAX_PACKET_BATCH};
 
 /// Maximum UDP datagram payload size
 const UDP_BUF_SIZE: usize = 65535;
@@ -80,7 +80,7 @@ impl Drop for ListenFdGuard {
 
 /// Tracked active TCP connection for graceful shutdown `_reconnect_` broadcast
 struct ActiveConn {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<PacketBuf>,
     close_sent: Arc<AtomicBool>,
 }
 
@@ -378,7 +378,7 @@ impl TarsServer {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let queue_cap = self.config.queue_cap.clamp(64, 10_000_000);
-        let (resp_tx, mut resp_rx) = mpsc::channel::<Vec<u8>>(queue_cap);
+        let (resp_tx, mut resp_rx) = mpsc::channel::<PacketBuf>(queue_cap);
         let write_timeout = self.config.write_timeout;
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
@@ -391,11 +391,23 @@ impl TarsServer {
             },
         );
 
-        // Dedicated writer task so multiple in-flight requests on the same connection
-        // can complete concurrently and write responses without head-of-line blocking (P1, P3).
+        // Dedicated writer task using batched scatter-gather `write_vectored` (`writev`) so
+        // multiple concurrent responses flush in one syscall and large `Composite` responses
+        // avoid copying their payload buffer.
         let writer_handle = tokio::spawn(async move {
-            while let Some(resp) = resp_rx.recv().await {
-                match optional_timeout(write_timeout, write_half.write_all(&resp)).await {
+            let mut batch: Vec<PacketBuf> = Vec::with_capacity(MAX_PACKET_BATCH);
+            while let Some(first) = resp_rx.recv().await {
+                batch.clear();
+                batch.push(first);
+                while batch.len() < MAX_PACKET_BATCH {
+                    match resp_rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
+                }
+                match optional_timeout(write_timeout, write_packet_batch(&mut write_half, &mut batch))
+                    .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         debug!("Write I/O error to {}: {}", addr, e);
@@ -414,11 +426,11 @@ impl TarsServer {
         let last_activity = Arc::new(Mutex::new(Instant::now()));
         let conn_in_flight = Arc::new(AtomicI32::new(0));
 
-        let send_close_once = |tx: &mpsc::Sender<Vec<u8>>| {
+        let send_close_once = |tx: &mpsc::Sender<PacketBuf>| {
             if !close_sent.swap(true, Ordering::AcqRel) {
                 let close_msg = self.protocol.get_close_msg();
                 if !close_msg.is_empty() {
-                    let _ = tx.try_send(close_msg);
+                    let _ = tx.try_send(PacketBuf::from(close_msg));
                 }
             }
         };
@@ -498,7 +510,7 @@ impl TarsServer {
                         let (pkg_len, status) = self.protocol.parse_package(&accumulated);
                         match status {
                             PackageStatus::Full => {
-                                let pkg = accumulated.split_to(pkg_len).to_vec();
+                                let pkg = accumulated.split_to(pkg_len).freeze();
                                 // Stamp recv_pkg_ts immediately upon receiving the package on the socket
                                 let recv_pkg_ts = now_unix_ms();
 
@@ -511,7 +523,9 @@ impl TarsServer {
                                         self.config.max_invoke, addr
                                     );
                                     let overload = self.protocol.invoke_overload(&pkg);
-                                    if !overload.is_empty() && resp_tx.try_send(overload).is_err() {
+                                    if !overload.is_empty()
+                                        && resp_tx.try_send(PacketBuf::from(overload)).is_err()
+                                    {
                                         break;
                                     }
                                     continue;
@@ -538,10 +552,12 @@ impl TarsServer {
 
                                     let response = optional_timeout(
                                         server.config.handle_timeout,
-                                        server.protocol.invoke(&mut ctx, &pkg),
+                                        server.protocol.invoke_packet(&mut ctx, &pkg),
                                     )
                                     .await
-                                    .unwrap_or_else(|_| server.protocol.invoke_timeout(&pkg));
+                                    .unwrap_or_else(|_| {
+                                        PacketBuf::from(server.protocol.invoke_timeout(&pkg))
+                                    });
 
                                     *la.lock() = Instant::now();
 
@@ -626,16 +642,17 @@ impl TarsServer {
         if close_msg.is_empty() {
             return;
         }
-        let conns: Vec<(mpsc::Sender<Vec<u8>>, Arc<AtomicBool>)> = self
+        let conns: Vec<(mpsc::Sender<PacketBuf>, Arc<AtomicBool>)> = self
             .active_conns
             .lock()
             .values()
             .map(|c| (c.tx.clone(), Arc::clone(&c.close_sent)))
             .collect();
 
+        let close_pkt = PacketBuf::from(close_msg);
         for (tx, sent_flag) in conns {
             if !sent_flag.swap(true, Ordering::AcqRel) {
-                let _ = tx.try_send(close_msg.clone());
+                let _ = tx.try_send(close_pkt.clone());
             }
         }
     }

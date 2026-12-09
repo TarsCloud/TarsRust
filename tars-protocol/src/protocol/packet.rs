@@ -1,7 +1,8 @@
 //! Request and Response packet definitions
 
+use bytes::Bytes;
 use std::collections::HashMap;
-use tars_core::codec::{max_package_length, Buffer, Reader};
+use tars_core::codec::{max_package_length, Buffer, PacketBuf, Reader, ZERO_COPY_BODY_THRESHOLD};
 use tars_core::{Result, TarsError};
 
 /// Request packet structure (aligned with `RequestF.tars`)
@@ -114,6 +115,71 @@ impl RequestPacket {
         let mut buf = Buffer::with_length_prefix(256);
         self.write_to(&mut buf)?;
         Ok(buf.finish_with_length())
+    }
+
+    /// Encode to a zero-copy [`PacketBuf`] with 4-byte length prefix.
+    ///
+    /// Small packets (`s_buffer.len() < ZERO_COPY_BODY_THRESHOLD`) are packed into a single
+    /// contiguous `Bytes`; large packets use 3-segment scatter-gather (`head + body + tail`).
+    pub fn encode_packet(&self) -> Result<PacketBuf> {
+        if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
+            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
+            self.write_to(&mut buf)?;
+            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+        } else {
+            self.encode_composite_with_body(Bytes::copy_from_slice(&self.s_buffer))
+        }
+    }
+
+    /// Consume `self` and encode to a zero-copy [`PacketBuf`] without copying `s_buffer`
+    /// when `s_buffer.len() >= ZERO_COPY_BODY_THRESHOLD`.
+    pub fn encode_into_packet(self) -> Result<PacketBuf> {
+        if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
+            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
+            self.write_to(&mut buf)?;
+            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+        } else {
+            let body = Bytes::from(self.s_buffer);
+            let mut head_buf = Buffer::with_length_prefix(128);
+            head_buf.write_int16(self.i_version, 1)?;
+            head_buf.write_int8(self.c_packet_type, 2)?;
+            head_buf.write_int32(self.i_message_type, 3)?;
+            head_buf.write_int32(self.i_request_id, 4)?;
+            head_buf.write_string(&self.s_servant_name, 5)?;
+            head_buf.write_string(&self.s_func_name, 6)?;
+            head_buf.write_bytes_header(body.len(), 7)?;
+
+            let mut tail_buf = Buffer::with_capacity(64);
+            tail_buf.write_int32(self.i_timeout, 8)?;
+            tail_buf.write_string_map(&self.context, 9)?;
+            tail_buf.write_string_map(&self.status, 10)?;
+            let tail = tail_buf.into_bytes();
+
+            let total_len = head_buf.len() + body.len() + tail.len();
+            let head = head_buf.finish_with_explicit_length_bytes(total_len);
+            Ok(PacketBuf::composite(head, body, tail))
+        }
+    }
+
+    fn encode_composite_with_body(&self, body: Bytes) -> Result<PacketBuf> {
+        let mut head_buf = Buffer::with_length_prefix(128);
+        head_buf.write_int16(self.i_version, 1)?;
+        head_buf.write_int8(self.c_packet_type, 2)?;
+        head_buf.write_int32(self.i_message_type, 3)?;
+        head_buf.write_int32(self.i_request_id, 4)?;
+        head_buf.write_string(&self.s_servant_name, 5)?;
+        head_buf.write_string(&self.s_func_name, 6)?;
+        head_buf.write_bytes_header(body.len(), 7)?;
+
+        let mut tail_buf = Buffer::with_capacity(64);
+        tail_buf.write_int32(self.i_timeout, 8)?;
+        tail_buf.write_string_map(&self.context, 9)?;
+        tail_buf.write_string_map(&self.status, 10)?;
+        let tail = tail_buf.into_bytes();
+
+        let total_len = head_buf.len() + body.len() + tail.len();
+        let head = head_buf.finish_with_explicit_length_bytes(total_len);
+        Ok(PacketBuf::composite(head, body, tail))
     }
 
     /// Write packet to buffer (without length prefix)
@@ -293,6 +359,97 @@ impl ResponsePacket {
         let mut buf = Buffer::with_length_prefix(256);
         self.write_to(&mut buf)?;
         Ok(buf.finish_with_length())
+    }
+
+    /// Encode to a zero-copy [`PacketBuf`] with 4-byte length prefix.
+    pub fn encode_packet(&self) -> Result<PacketBuf> {
+        if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
+            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
+            self.write_to(&mut buf)?;
+            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+        } else {
+            let body = Bytes::copy_from_slice(&self.s_buffer);
+            self.encode_composite_with_body(body)
+        }
+    }
+
+    /// Consume `self` and encode to a zero-copy [`PacketBuf`] without copying `s_buffer`
+    /// when `s_buffer.len() >= ZERO_COPY_BODY_THRESHOLD`.
+    pub fn encode_into_packet(self) -> Result<PacketBuf> {
+        if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
+            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
+            self.write_to(&mut buf)?;
+            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+        } else {
+            let body = Bytes::from(self.s_buffer);
+            let mut head_buf = Buffer::with_length_prefix(64);
+            head_buf.write_int16(self.i_version, 1)?;
+            head_buf.write_int8(self.c_packet_type, 2)?;
+            head_buf.write_int32(self.i_request_id, 3)?;
+            head_buf.write_int32(self.i_message_type, 4)?;
+            head_buf.write_int32(self.i_ret, 5)?;
+            head_buf.write_bytes_header(body.len(), 6)?;
+
+            let mut tail_buf = Buffer::with_capacity(64);
+            tail_buf.write_string_map(&self.status, 7)?;
+            if !self.s_result_desc.is_empty() {
+                tail_buf.write_string(&self.s_result_desc, 8)?;
+            }
+            if !self.context.is_empty() {
+                tail_buf.write_string_map(&self.context, 9)?;
+            }
+            let tail = tail_buf.into_bytes();
+
+            let total_len = head_buf.len() + body.len() + tail.len();
+            let head = head_buf.finish_with_explicit_length_bytes(total_len);
+            Ok(PacketBuf::composite(head, body, tail))
+        }
+    }
+
+    fn encode_composite_with_body(&self, body: Bytes) -> Result<PacketBuf> {
+        let mut head_buf = Buffer::with_length_prefix(64);
+        head_buf.write_int16(self.i_version, 1)?;
+        head_buf.write_int8(self.c_packet_type, 2)?;
+        head_buf.write_int32(self.i_request_id, 3)?;
+        head_buf.write_int32(self.i_message_type, 4)?;
+        head_buf.write_int32(self.i_ret, 5)?;
+        head_buf.write_bytes_header(body.len(), 6)?;
+
+        let mut tail_buf = Buffer::with_capacity(64);
+        tail_buf.write_string_map(&self.status, 7)?;
+        if !self.s_result_desc.is_empty() {
+            tail_buf.write_string(&self.s_result_desc, 8)?;
+        }
+        if !self.context.is_empty() {
+            tail_buf.write_string_map(&self.context, 9)?;
+        }
+        let tail = tail_buf.into_bytes();
+
+        let total_len = head_buf.len() + body.len() + tail.len();
+        let head = head_buf.finish_with_explicit_length_bytes(total_len);
+        Ok(PacketBuf::composite(head, body, tail))
+    }
+
+    /// Encode automatically into a zero-copy [`PacketBuf`], choosing TUP v3 layout when
+    /// `i_version == TUP_VERSION` (3) and standard `ResponsePacket` layout otherwise.
+    pub fn encode_auto_packet(self) -> Result<PacketBuf> {
+        if self.i_version == tars_core::consts::TUP_VERSION {
+            let req = RequestPacket {
+                i_version: self.i_version,
+                c_packet_type: self.c_packet_type,
+                i_message_type: self.i_message_type,
+                i_request_id: self.i_request_id,
+                s_servant_name: String::new(),
+                s_func_name: String::new(),
+                s_buffer: self.s_buffer,
+                i_timeout: 0,
+                context: self.context,
+                status: self.status,
+            };
+            req.encode_into_packet()
+        } else {
+            self.encode_into_packet()
+        }
     }
 
     /// Encode a TUP v3 response using the `RequestPacket` wire layout
@@ -481,5 +638,55 @@ mod tests {
         let truncated = &encoded[..encoded.len() - 1];
         assert!(RequestPacket::decode_framed(truncated).is_err());
         assert!(RequestPacket::decode(truncated).is_err());
+    }
+
+    #[test]
+    fn test_packet_buf_zero_copy_composite_matches_contiguous_wire_bytes() {
+        // Small payload -> Single
+        let mut small_req = RequestPacket::new();
+        small_req.i_request_id = 11;
+        small_req.s_servant_name = "Test.App.Obj".into();
+        small_req.s_func_name = "ping".into();
+        small_req.s_buffer = vec![1, 2, 3, 4];
+        let small_pkt = small_req.encode_packet().unwrap();
+        assert!(matches!(small_pkt, PacketBuf::Single(_)));
+        assert_eq!(small_pkt.to_vec(), small_req.encode().unwrap());
+
+        // Large payload (>= 4096) -> 3-segment Composite, byte-for-byte identical to encode()
+        let mut large_req = RequestPacket::new();
+        large_req.i_request_id = 22;
+        large_req.s_servant_name = "Test.App.Obj".into();
+        large_req.s_func_name = "echo".into();
+        large_req.s_buffer = vec![0xAB; ZERO_COPY_BODY_THRESHOLD + 512];
+        large_req.i_timeout = 5000;
+        large_req.context.insert("k".into(), "v".into());
+        large_req.status.insert("s".into(), "1".into());
+        let expected_req = large_req.encode().unwrap();
+        let composite_req = large_req.clone().encode_into_packet().unwrap();
+        assert!(matches!(composite_req, PacketBuf::Composite { .. }));
+        assert_eq!(composite_req.len(), expected_req.len());
+        assert_eq!(composite_req.to_vec(), expected_req);
+        let decoded_req = RequestPacket::decode_framed(&composite_req.to_vec()).unwrap();
+        assert_eq!(decoded_req.i_request_id, 22);
+        assert_eq!(decoded_req.s_buffer.len(), ZERO_COPY_BODY_THRESHOLD + 512);
+        assert_eq!(decoded_req.context.get("k").map(String::as_str), Some("v"));
+
+        // Large response (>= 4096) -> 3-segment Composite, byte-for-byte identical to encode()
+        let mut status = HashMap::new();
+        status.insert("st".into(), "ok".into());
+        let mut context = HashMap::new();
+        context.insert("ck".into(), "cv".into());
+        let large_rsp = ResponsePacket::success(22, vec![0xCD; ZERO_COPY_BODY_THRESHOLD + 1024])
+            .with_meta(tars_core::consts::TARS_VERSION, 0, 0, status, context);
+        let expected_rsp = large_rsp.encode().unwrap();
+        let composite_rsp = large_rsp.clone().encode_auto_packet().unwrap();
+        assert!(matches!(composite_rsp, PacketBuf::Composite { .. }));
+        assert_eq!(composite_rsp.len(), expected_rsp.len());
+        assert_eq!(composite_rsp.to_vec(), expected_rsp);
+        let decoded_rsp = ResponsePacket::decode_framed(&composite_rsp.to_vec()).unwrap();
+        assert_eq!(decoded_rsp.i_request_id, 22);
+        assert_eq!(decoded_rsp.s_buffer.len(), ZERO_COPY_BODY_THRESHOLD + 1024);
+        assert_eq!(decoded_rsp.status.get("st").map(String::as_str), Some("ok"));
+        assert_eq!(decoded_rsp.context.get("ck").map(String::as_str), Some("cv"));
     }
 }

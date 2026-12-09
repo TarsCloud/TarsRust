@@ -32,7 +32,7 @@ mod buffer;
 mod reader;
 mod types;
 
-pub use buffer::Buffer;
+pub use buffer::{Buffer, PacketBuf, ZERO_COPY_BODY_THRESHOLD};
 pub use reader::{Reader, MAX_SKIP_DEPTH};
 pub use types::*;
 

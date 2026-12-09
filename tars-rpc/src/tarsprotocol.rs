@@ -24,7 +24,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::{debug, error, warn};
 
-use tars_core::codec::PackageStatus;
+use tars_core::codec::{PackageStatus, PacketBuf};
 use tars_core::{consts, Context, Result};
 use tars_protocol::{RequestPacket, ResponsePacket};
 use tars_transport::filter::{DispatchFn, Filters};
@@ -213,8 +213,8 @@ impl<D: TarsDispatch + 'static> TarsProtocol<D> {
         }
     }
 
-    /// Core async invocation logic invoked by [`ServerProtocolHandler::invoke`].
-    async fn handle_invoke(&self, ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {
+    /// Core async invocation logic invoked by [`ServerProtocolHandler::invoke_packet`].
+    async fn handle_invoke_packet(&self, ctx: &mut Context, pkg: &[u8]) -> PacketBuf {
         let req = match RequestPacket::decode_framed(pkg) {
             Ok(req) => req,
             Err(err) => {
@@ -224,7 +224,7 @@ impl<D: TarsDispatch + 'static> TarsProtocol<D> {
                     consts::TARS_SERVER_DECODE_ERR,
                     &err.to_string(),
                 )
-                .encode()
+                .encode_into_packet()
                 .unwrap_or_default();
             }
         };
@@ -298,9 +298,9 @@ impl<D: TarsDispatch + 'static> TarsProtocol<D> {
             );
             self.report_stat(&req, rsp.i_ret, recv_pkg_ts);
             if req.c_packet_type == consts::TARS_ONEWAY {
-                return Vec::new();
+                return PacketBuf::empty();
             }
-            return rsp.encode_auto().unwrap_or_default();
+            return rsp.encode_auto_packet().unwrap_or_default();
         }
 
         // Short-circuit built-in health probe `tars_ping` without running business filters/dispatch.
@@ -314,9 +314,9 @@ impl<D: TarsDispatch + 'static> TarsProtocol<D> {
             );
             self.report_stat(&req, rsp.i_ret, recv_pkg_ts);
             if req.c_packet_type == consts::TARS_ONEWAY {
-                return Vec::new();
+                return PacketBuf::empty();
             }
-            return rsp.encode_auto().unwrap_or_default();
+            return rsp.encode_auto_packet().unwrap_or_default();
         }
 
         // Populate request status & context when with_context is enabled.
@@ -358,10 +358,10 @@ impl<D: TarsDispatch + 'static> TarsProtocol<D> {
         self.report_stat(&req, rsp.i_ret, recv_pkg_ts);
 
         if req.c_packet_type == consts::TARS_ONEWAY {
-            return Vec::new();
+            return PacketBuf::empty();
         }
 
-        rsp.encode_auto().unwrap_or_default()
+        rsp.encode_auto_packet().unwrap_or_default()
     }
 }
 
@@ -381,7 +381,21 @@ impl<D: TarsDispatch + 'static> ServerProtocolHandler for TarsProtocol<D> {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(self.handle_invoke(ctx, pkg))
+        Box::pin(async move { self.handle_invoke_packet(ctx, pkg).await.to_vec() })
+    }
+
+    fn invoke_packet<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        ctx: &'life1 mut Context,
+        pkg: &'life2 [u8],
+    ) -> Pin<Box<dyn Future<Output = PacketBuf> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(self.handle_invoke_packet(ctx, pkg))
     }
 
     /// Build timeout response matching `TarsGo/tars/tarsprotocol.go:199-209`

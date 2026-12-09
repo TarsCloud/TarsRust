@@ -51,6 +51,12 @@ pub trait Protocol: Send + Sync {
     /// Encode request packet
     fn request_pack(&self, req: &RequestPacket) -> Result<Vec<u8>>;
 
+    /// Encode request packet into a zero-copy [`codec::PacketBuf`] (single `Bytes` for small
+    /// payloads, 3-segment scatter-gather `Composite` for large payloads).
+    fn request_pack_packet(&self, req: &RequestPacket) -> Result<codec::PacketBuf> {
+        Ok(codec::PacketBuf::from(self.request_pack(req)?))
+    }
+
     /// Decode response packet
     fn response_unpack(&self, pkg: &[u8]) -> Result<ResponsePacket>;
 }
@@ -72,6 +78,10 @@ impl Protocol for TarsProtocol {
 
     fn request_pack(&self, req: &RequestPacket) -> Result<Vec<u8>> {
         req.encode()
+    }
+
+    fn request_pack_packet(&self, req: &RequestPacket) -> Result<codec::PacketBuf> {
+        req.encode_packet()
     }
 
     fn response_unpack(&self, pkg: &[u8]) -> Result<ResponsePacket> {

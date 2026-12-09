@@ -37,8 +37,81 @@ pub use tls::{
 #[cfg(any(test, feature = "insecure-tls"))]
 pub use tls::create_insecure_client_config;
 
-use tars_core::codec::PackageStatus;
+use bytes::Bytes;
+use std::io::IoSlice;
+use tars_core::codec::{PackageStatus, PacketBuf};
 use tars_protocol::{RequestPacket, ResponsePacket};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+/// Maximum number of `IoSlice` segments passed to a single `write_vectored` (`writev`) syscall.
+pub(crate) const MAX_IOV_BATCH: usize = 64;
+
+/// Maximum number of ready packets coalesced per `write_vectored` batch.
+pub(crate) const MAX_PACKET_BATCH: usize = 32;
+
+/// Write a batch of [`PacketBuf`]s using scatter-gather `write_vectored` (`writev`),
+/// handling partial writes cleanly across segment and packet boundaries.
+pub(crate) async fn write_packet_batch<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    batch: &mut [PacketBuf],
+) -> std::io::Result<()> {
+    let mut idx = 0;
+    while idx < batch.len() {
+        while idx < batch.len() && batch[idx].is_empty() {
+            idx += 1;
+        }
+        if idx >= batch.len() {
+            break;
+        }
+
+        // Fast path: single contiguous packet remaining
+        if idx + 1 == batch.len() {
+            if let PacketBuf::Single(ref b) = batch[idx] {
+                writer.write_all(b).await?;
+                batch[idx].advance(b.len());
+                break;
+            }
+        }
+
+        let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(MAX_IOV_BATCH);
+        for pkt in &batch[idx..] {
+            let needed = pkt.segment_count();
+            if needed == 0 {
+                continue;
+            }
+            if slices.len() + needed > MAX_IOV_BATCH && !slices.is_empty() {
+                break;
+            }
+            pkt.push_io_slices(&mut slices);
+        }
+
+        if slices.is_empty() {
+            break;
+        }
+
+        let written = writer.write_vectored(&slices).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write packet batch to transport",
+            ));
+        }
+
+        let mut remaining = written;
+        while remaining > 0 && idx < batch.len() {
+            let avail = batch[idx].len();
+            if remaining >= avail {
+                batch[idx].advance(avail);
+                remaining -= avail;
+                idx += 1;
+            } else {
+                batch[idx].advance(remaining);
+                remaining = 0;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Client protocol interface for handling incoming data
 pub trait ClientProtocol: Send + Sync {
@@ -48,6 +121,12 @@ pub trait ClientProtocol: Send + Sync {
 
     /// Handle received package
     fn recv(&self, pkg: Vec<u8>);
+
+    /// Zero-copy receive hook using `Bytes` sliced directly from the connection read buffer.
+    /// Defaults to delegating to [`recv`](Self::recv).
+    fn recv_bytes(&self, pkg: Bytes) {
+        self.recv(pkg.to_vec());
+    }
 
     /// Notify handler that the underlying connection dropped so in-flight requests can fail fast
     fn on_disconnect(&self) {}
@@ -61,6 +140,13 @@ pub trait ServerProtocolHandler: Send + Sync {
 
     /// Handle request and return response
     async fn invoke(&self, ctx: &mut tars_core::Context, pkg: &[u8]) -> Vec<u8>;
+
+    /// Handle request and return a zero-copy [`PacketBuf`] response (single `Bytes` for small
+    /// payloads, 3-segment scatter-gather `Composite` for large payloads).
+    /// Defaults to wrapping [`invoke`](Self::invoke) for backwards compatibility.
+    async fn invoke_packet(&self, ctx: &mut tars_core::Context, pkg: &[u8]) -> PacketBuf {
+        PacketBuf::from(self.invoke(ctx, pkg).await)
+    }
 
     /// Handle timeout
     fn invoke_timeout(&self, pkg: &[u8]) -> Vec<u8>;

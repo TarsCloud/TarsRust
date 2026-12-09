@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use async_trait::async_trait;
 use tars_core::{consts, Context, Result, TarsError};
-use tars_core::codec::{Buffer, PackageStatus, Reader, TarsDecode, TarsEncode, TarsStruct, TarsType, parse_package};
+use tars_core::codec::{Buffer, PackageStatus, PacketBuf, Reader, TarsDecode, TarsEncode, TarsStruct, TarsType, parse_package};
 use tars_protocol::protocol::{RequestPacket, ResponsePacket, UniAttribute};
 use tars_rpc::servant::ServantProxy;
 use tars_transport::filter::{DispatchFn, Filters};
@@ -981,11 +981,15 @@ pub mod demo {
         }
 
         async fn invoke(&self, ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {
+            self.invoke_packet(ctx, pkg).await.to_vec()
+        }
+
+        async fn invoke_packet(&self, ctx: &mut Context, pkg: &[u8]) -> PacketBuf {
             let __req = match RequestPacket::decode_framed(pkg) {
                 Ok(r) => r,
                 Err(e) => {
                     return ResponsePacket::error(0, consts::TARS_SERVER_DECODE_ERR, &e.to_string())
-                        .encode().unwrap_or_default();
+                        .encode_into_packet().unwrap_or_default();
                 }
             };
             // Populate Context from incoming RequestPacket
@@ -1024,20 +1028,20 @@ pub mod demo {
             // Check queue timeout before dispatching
             if ctx.is_expired() {
                 if __oneway {
-                    return Vec::new();
+                    return PacketBuf::empty();
                 }
                 return ResponsePacket::error(__req.i_request_id, consts::TARS_SERVER_QUEUE_TIMEOUT, "server invoke timeout")
                     .with_meta(__req.i_version, __req.c_packet_type, 0, ctx.res_status(), ctx.res_context())
-                    .encode_auto().unwrap_or_default();
+                    .encode_auto_packet().unwrap_or_default();
             }
             // Intercept tars_ping directly at protocol layer
             if __req.s_func_name == "tars_ping" {
                 if __oneway {
-                    return Vec::new();
+                    return PacketBuf::empty();
                 }
                 return ResponsePacket::success(__req.i_request_id, Vec::new())
                     .with_meta(__req.i_version, __req.c_packet_type, 0, HashMap::new(), HashMap::new())
-                    .encode_auto().unwrap_or_default();
+                    .encode_auto_packet().unwrap_or_default();
             }
             let __res = if let Some(ref __filters) = self.filters {
                 if __filters.has_server_filters() {
@@ -1058,13 +1062,13 @@ pub mod demo {
                 self.dispatch(ctx, &__req).await
             };
             if __oneway {
-                return Vec::new();
+                return PacketBuf::empty();
             }
             match __res {
-                Ok(__resp) => __resp.encode_auto().unwrap_or_default(),
+                Ok(__resp) => __resp.encode_auto_packet().unwrap_or_default(),
                 Err(__e) => ResponsePacket::error(__req.i_request_id, __e.error_code(), &__e.to_string())
                     .with_meta(__req.i_version, __req.c_packet_type, 0, ctx.res_status(), ctx.res_context())
-                    .encode_auto().unwrap_or_default(),
+                    .encode_auto_packet().unwrap_or_default(),
             }
         }
 
