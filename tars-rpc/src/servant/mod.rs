@@ -102,6 +102,13 @@ pub(crate) enum FilterSource {
 }
 
 impl FilterSource {
+    fn has_client_filters(&self) -> bool {
+        match self {
+            FilterSource::Snapshot(f) => f.has_client_filters(),
+            FilterSource::Shared(lock) => lock.read().has_client_filters(),
+        }
+    }
+
     fn build_client_chain(&self, invoke_fn: InvokeFn) -> Option<ClientFilter> {
         match self {
             FilterSource::Snapshot(f) => {
@@ -974,31 +981,50 @@ impl ServantProxy {
         let func_name = msg.req.s_func_name.clone();
         let is_oneway = msg.req.c_packet_type == consts::TARS_ONEWAY;
         let selected_ep: Arc<RwLock<Option<Endpoint>>> = Arc::new(RwLock::new(None));
-
-        let pool = Arc::clone(&self.pool);
-        let queue_len = Arc::clone(&self.queue_len);
         let obj_queue_max = self.obj_queue_max.load(Ordering::Relaxed);
-        let ep_slot = Arc::clone(&selected_ep);
 
-        let invoke_fn: InvokeFn = Arc::new(move |c, m, t| {
-            let pool = Arc::clone(&pool);
-            let queue_len = Arc::clone(&queue_len);
-            let ep_slot = Arc::clone(&ep_slot);
-            Box::pin(async move {
-                Self::do_invoke_core(pool, queue_len, obj_queue_max, ep_slot, c, m, t).await
-            })
-        });
-
-        let filter_chain = self
+        let has_filters = self
             .filters
             .read()
             .as_ref()
-            .and_then(|src| src.build_client_chain(Arc::clone(&invoke_fn)));
+            .map(|src| src.has_client_filters())
+            .unwrap_or(false);
 
-        let result = if let Some(chain) = filter_chain {
-            chain(ctx, msg, invoke_fn, timeout).await
+        let result = if has_filters {
+            let pool = Arc::clone(&self.pool);
+            let queue_len = Arc::clone(&self.queue_len);
+            let ep_slot = Arc::clone(&selected_ep);
+            let invoke_fn: InvokeFn = Arc::new(move |c, m, t| {
+                let pool = Arc::clone(&pool);
+                let queue_len = Arc::clone(&queue_len);
+                let ep_slot = Arc::clone(&ep_slot);
+                Box::pin(async move {
+                    Self::do_invoke_core(pool, queue_len, obj_queue_max, ep_slot, c, m, t, false)
+                        .await
+                })
+            });
+            let filter_chain = self
+                .filters
+                .read()
+                .as_ref()
+                .and_then(|src| src.build_client_chain(Arc::clone(&invoke_fn)));
+            if let Some(chain) = filter_chain {
+                chain(ctx, msg, invoke_fn, timeout).await
+            } else {
+                invoke_fn(ctx, msg, timeout).await
+            }
         } else {
-            invoke_fn(ctx, msg, timeout).await
+            Self::do_invoke_core(
+                Arc::clone(&self.pool),
+                Arc::clone(&self.queue_len),
+                obj_queue_max,
+                Arc::clone(&selected_ep),
+                ctx,
+                msg,
+                timeout,
+                true,
+            )
+            .await
         };
 
         // Report client statistics ONCE around the entire invoke (covers selection errors,
@@ -1077,6 +1103,7 @@ impl ServantProxy {
     }
 
     /// Core transport invocation executed inside the filter chain (aligned with `TarsGo/tars/servant.go:227-295`).
+    #[allow(clippy::too_many_arguments)]
     async fn do_invoke_core(
         pool: Arc<SharedEndpointPool>,
         queue_len: Arc<AtomicI32>,
@@ -1085,6 +1112,7 @@ impl ServantProxy {
         ctx: Context,
         mut msg: Message,
         timeout: Duration,
+        take_body: bool,
     ) -> Result<Message> {
         // Select adapter INSIDE the filter chain so pre-filters/middlewares can modify
         // `msg.is_hash`, `msg.hash_code`, `msg.hash_type`, or `ctx` before endpoint selection.
@@ -1112,7 +1140,12 @@ impl ServantProxy {
         *selected_ep.write() = Some(ep.clone());
 
         if is_oneway {
-            if let Err(e) = adapter.send(&msg.req).await {
+            let send_res = if take_body {
+                adapter.send_take_body(&mut msg.req).await
+            } else {
+                adapter.send(&msg.req).await
+            };
+            if let Err(e) = send_res {
                 adapter.fail_add();
                 return Err(e);
             }
@@ -1123,7 +1156,12 @@ impl ServantProxy {
         }
 
         let rx = adapter.register_response(req_id);
-        if let Err(e) = adapter.send(&msg.req).await {
+        let send_res = if take_body {
+            adapter.send_take_body(&mut msg.req).await
+        } else {
+            adapter.send(&msg.req).await
+        };
+        if let Err(e) = send_res {
             adapter.unregister_response(req_id);
             adapter.fail_add();
             return Err(e);

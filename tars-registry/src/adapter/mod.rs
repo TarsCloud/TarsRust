@@ -382,6 +382,35 @@ impl AdapterProxy {
         Ok(())
     }
 
+    /// Send a request, taking ownership of `req.s_buffer` to avoid copying large payloads
+    /// (`>= 4 KiB`) into the outgoing `PacketBuf::Composite`.
+    pub async fn send_take_body(&self, req: &mut RequestPacket) -> Result<()> {
+        self.send_count.fetch_add(1, Ordering::Relaxed);
+
+        let data = {
+            let proto = self.shared.protocol.read();
+            proto.request_pack_take_body(req)?
+        };
+
+        let (client_id, client) = {
+            let guard = self.shared.client.read();
+            (guard.0, Arc::clone(&guard.1))
+        };
+        if req.c_packet_type == consts::TARS_ONEWAY {
+            client.send_oneway_packet(data).await?;
+            return Ok(());
+        }
+
+        client.send_packet(data).await?;
+
+        if let Some(mut entry) = self.shared.responses.get_mut(&req.i_request_id) {
+            entry.sent_client = Some(client);
+            entry.sent_client_id = Some(client_id);
+        }
+
+        Ok(())
+    }
+
     /// Send a one-way request explicitly (no response expected).
     pub async fn send_oneway(&self, req: &RequestPacket) -> Result<()> {
         self.send_count.fetch_add(1, Ordering::Relaxed);

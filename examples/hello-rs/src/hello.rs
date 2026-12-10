@@ -291,7 +291,7 @@ pub mod test_app {
         }
 
         pub async fn hello_with_context(&self, ctx: Context, no: i32, name: String, req_context: &mut HashMap<String, String>, req_status: &mut HashMap<String, String>) -> Result<String> {
-            let mut __buf = Buffer::new();
+            let mut __buf = Buffer::with_capacity(256);
             no.encode(&mut __buf, 1)?;
             name.encode(&mut __buf, 2)?;
             let mut __send_ctx = ctx.req_context();
@@ -302,7 +302,7 @@ pub mod test_app {
             for (__k, __v) in req_status.iter() {
                 __send_status.insert(__k.clone(), __v.clone());
             }
-            let __resp = self.proxy.invoke(ctx.clone(), "hello", __buf.to_bytes(), __send_status, __send_ctx).await?;
+            let __resp = self.proxy.invoke(ctx.clone(), "hello", __buf.into_vec(), __send_status, __send_ctx).await?;
             ctx.set_res_status(__resp.status.clone());
             ctx.set_res_context(__resp.context.clone());
             *req_status = __resp.status.clone();
@@ -320,14 +320,14 @@ pub mod test_app {
         }
 
         pub async fn hello_oneway_with_context(&self, ctx: Context, no: i32, name: String, req_context: HashMap<String, String>, req_status: HashMap<String, String>) -> Result<()> {
-            let mut __buf = Buffer::new();
+            let mut __buf = Buffer::with_capacity(256);
             no.encode(&mut __buf, 1)?;
             name.encode(&mut __buf, 2)?;
             let mut __send_ctx = ctx.req_context();
             __send_ctx.extend(req_context);
             let mut __send_status = ctx.req_status();
             __send_status.extend(req_status);
-            self.proxy.invoke_oneway(ctx, "hello", __buf.to_bytes(), __send_status, __send_ctx).await
+            self.proxy.invoke_oneway(ctx, "hello", __buf.into_vec(), __send_status, __send_ctx).await
         }
     }
 
@@ -404,20 +404,20 @@ pub mod test_app {
                     let __ret = inner.hello(ctx, no, name).await?;
                     match __req.i_version {
                         consts::TARS_VERSION => {
-                            let mut __out = Buffer::new();
+                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));
                             __ret.encode(&mut __out, 0)?;
-                            __out.to_bytes()
+                            __out.into_vec()
                         }
                         consts::TUP_VERSION => {
                             let mut __rsp_tup = UniAttribute::new();
                             let mut __ret_buf = Buffer::new();
                             __ret.encode(&mut __ret_buf, 0)?;
-                            let __ret_bytes = __ret_buf.to_bytes();
+                            let __ret_bytes = __ret_buf.into_vec();
                             __rsp_tup.put_buffer("", __ret_bytes.clone());
                             __rsp_tup.put_buffer("tars_ret", __ret_bytes);
-                            let mut __out = Buffer::new();
+                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));
                             __rsp_tup.encode(&mut __out)?;
-                            __out.to_bytes()
+                            __out.into_vec()
                         }
                         consts::JSON_VERSION => {
                             let mut __s = String::from("{");

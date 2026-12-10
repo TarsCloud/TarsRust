@@ -237,8 +237,15 @@ impl Buffer {
     }
 
     /// Consume the buffer and return zero-copy `Bytes`.
+    #[inline]
     pub fn into_bytes(self) -> Bytes {
         self.buf.freeze()
+    }
+
+    /// Consume the buffer and return a `Vec<u8>` without copying when uniquely owned.
+    #[inline]
+    pub fn into_vec(self) -> Vec<u8> {
+        Vec::from(self.buf)
     }
 
     /// Backfill the 4-byte length header reserved by [`with_length_prefix`](Self::with_length_prefix)
@@ -375,6 +382,7 @@ impl Buffer {
 
     /// Write raw bytes as a Tars string (`String1` / `String4`).
     pub fn write_string_bytes(&mut self, bytes: &[u8], tag: u8) -> Result<()> {
+        self.buf.reserve(bytes.len() + 6);
         if bytes.len() > 255 {
             self.write_head(TarsType::String4, tag)?;
             self.buf.put_u32(bytes.len() as u32);
@@ -393,6 +401,7 @@ impl Buffer {
 
     /// Write bytes value (SimpleList)
     pub fn write_bytes(&mut self, data: &[u8], tag: u8) -> Result<()> {
+        self.buf.reserve(data.len() + 8);
         self.write_head(TarsType::SimpleList, tag)?;
         self.write_head(TarsType::Byte, 0)?;
         self.write_int32(data.len() as i32, 0)?;
@@ -410,6 +419,7 @@ impl Buffer {
 
     /// Write bytes as vector of int8 (for compatibility with Go version)
     pub fn write_bytes_as_int8_vec(&mut self, data: &[u8], tag: u8) -> Result<()> {
+        self.buf.reserve(data.len() + 8);
         self.write_head(TarsType::SimpleList, tag)?;
         self.write_head(TarsType::Byte, 0)?;
         self.write_int32(data.len() as i32, 0)?;

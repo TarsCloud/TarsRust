@@ -712,7 +712,7 @@ func (g *Generator) generateProxyMethods(sb *strings.Builder, op *ast.Operation,
 	sb.WriteString("            for (__k, __v) in req_status.iter() {\n")
 	sb.WriteString("                __send_status.insert(__k.clone(), __v.clone());\n")
 	sb.WriteString("            }\n")
-	sb.WriteString(fmt.Sprintf("            let __resp = self.proxy.invoke(ctx.clone(), %q, __buf.to_bytes(), __send_status, __send_ctx).await?;\n", op.Name))
+	sb.WriteString(fmt.Sprintf("            let __resp = self.proxy.invoke(ctx.clone(), %q, __buf.into_vec(), __send_status, __send_ctx).await?;\n", op.Name))
 	sb.WriteString("            ctx.set_res_status(__resp.status.clone());\n")
 	sb.WriteString("            ctx.set_res_context(__resp.context.clone());\n")
 	sb.WriteString("            *req_status = __resp.status.clone();\n")
@@ -771,7 +771,7 @@ func (g *Generator) generateProxyMethods(sb *strings.Builder, op *ast.Operation,
 	sb.WriteString("            __send_ctx.extend(req_context);\n")
 	sb.WriteString("            let mut __send_status = ctx.req_status();\n")
 	sb.WriteString("            __send_status.extend(req_status);\n")
-	sb.WriteString(fmt.Sprintf("            self.proxy.invoke_oneway(ctx, %q, __buf.to_bytes(), __send_status, __send_ctx).await\n", op.Name))
+	sb.WriteString(fmt.Sprintf("            self.proxy.invoke_oneway(ctx, %q, __buf.into_vec(), __send_status, __send_ctx).await\n", op.Name))
 	sb.WriteString("        }\n")
 }
 
@@ -814,7 +814,7 @@ func (g *Generator) routeKeyHashExpr(argName string, t ast.Type, currentNs strin
 // emitProxyRequestEncode encodes all parameters (both in and default out params)
 // at their 1-based tags, matching TarsGo gen_go.go:1086-1101.
 func (g *Generator) emitProxyRequestEncode(sb *strings.Builder, indent string, op *ast.Operation, currentNs string) {
-	sb.WriteString(indent + "let mut __buf = Buffer::new();\n")
+	sb.WriteString(indent + "let mut __buf = Buffer::with_capacity(256);\n")
 	tag := 0
 	for _, p := range op.Params {
 		tag++
@@ -1110,14 +1110,14 @@ func (g *Generator) emitDispatchArm(sb *strings.Builder, indent string, op *ast.
 
 	// TARS v1 response
 	sb.WriteString(body + "    consts::TARS_VERSION => {\n")
-	sb.WriteString(body + "        let mut __out = Buffer::new();\n")
+	sb.WriteString(body + "        let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));\n")
 	if hasReturn {
 		g.emitEncode(sb, body+"        ", "__out", false, "__ret", op.ReturnType, 0, 0)
 	}
 	for i, p := range outParams {
 		g.emitEncode(sb, body+"        ", "__out", false, outNames[i], p.Type, outTags[i], 0)
 	}
-	sb.WriteString(body + "        __out.to_bytes()\n")
+	sb.WriteString(body + "        __out.into_vec()\n")
 	sb.WriteString(body + "    }\n")
 
 	// TUP v3 response (matching TarsGo gen_go.go:1544-1582)
@@ -1126,18 +1126,18 @@ func (g *Generator) emitDispatchArm(sb *strings.Builder, indent string, op *ast.
 	if hasReturn {
 		sb.WriteString(body + "        let mut __ret_buf = Buffer::new();\n")
 		g.emitEncode(sb, body+"        ", "__ret_buf", false, "__ret", op.ReturnType, 0, 0)
-		sb.WriteString(body + "        let __ret_bytes = __ret_buf.to_bytes();\n")
+		sb.WriteString(body + "        let __ret_bytes = __ret_buf.into_vec();\n")
 		sb.WriteString(body + "        __rsp_tup.put_buffer(\"\", __ret_bytes.clone());\n")
 		sb.WriteString(body + "        __rsp_tup.put_buffer(\"tars_ret\", __ret_bytes);\n")
 	}
 	for i, p := range outParams {
 		sb.WriteString(body + "        let mut __pbuf = Buffer::new();\n")
 		g.emitEncode(sb, body+"        ", "__pbuf", false, outNames[i], p.Type, 0, 0)
-		sb.WriteString(fmt.Sprintf("%s        __rsp_tup.put_buffer(%q, __pbuf.to_bytes());\n", body, p.Name))
+		sb.WriteString(fmt.Sprintf("%s        __rsp_tup.put_buffer(%q, __pbuf.into_vec());\n", body, p.Name))
 	}
-	sb.WriteString(body + "        let mut __out = Buffer::new();\n")
+	sb.WriteString(body + "        let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));\n")
 	sb.WriteString(body + "        __rsp_tup.encode(&mut __out)?;\n")
-	sb.WriteString(body + "        __out.to_bytes()\n")
+	sb.WriteString(body + "        __out.into_vec()\n")
 	sb.WriteString(body + "    }\n")
 
 	// JSON v5 response (matching TarsGo gen_go.go:1583-1606)

@@ -757,9 +757,12 @@ impl TarsClient {
         let read_timeout = self.config.read_timeout;
 
         let mut read_handle = tokio::spawn(async move {
-            let mut accumulated = BytesMut::with_capacity(8192);
+            let mut accumulated = BytesMut::with_capacity(65536);
 
             loop {
+                if accumulated.capacity() - accumulated.len() < 16384 {
+                    accumulated.reserve(65536);
+                }
                 match optional_timeout(read_timeout, read_half.read_buf(&mut accumulated)).await {
                     Ok(Ok(0)) => {
                         debug!("Connection closed by peer");

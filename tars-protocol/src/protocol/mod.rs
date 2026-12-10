@@ -57,6 +57,12 @@ pub trait Protocol: Send + Sync {
         Ok(codec::PacketBuf::from(self.request_pack(req)?))
     }
 
+    /// Encode request packet into a zero-copy [`codec::PacketBuf`], moving `req.s_buffer` out
+    /// without copying when large.
+    fn request_pack_take_body(&self, req: &mut RequestPacket) -> Result<codec::PacketBuf> {
+        self.request_pack_packet(req)
+    }
+
     /// Decode response packet
     fn response_unpack(&self, pkg: &[u8]) -> Result<ResponsePacket>;
 }
@@ -82,6 +88,10 @@ impl Protocol for TarsProtocol {
 
     fn request_pack_packet(&self, req: &RequestPacket) -> Result<codec::PacketBuf> {
         req.encode_packet()
+    }
+
+    fn request_pack_take_body(&self, req: &mut RequestPacket) -> Result<codec::PacketBuf> {
+        req.encode_take_body()
     }
 
     fn response_unpack(&self, pkg: &[u8]) -> Result<ResponsePacket> {

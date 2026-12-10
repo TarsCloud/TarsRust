@@ -422,7 +422,7 @@ impl TarsServer {
             let _ = write_half.shutdown().await;
         });
 
-        let mut accumulated = BytesMut::with_capacity(8192);
+        let mut accumulated = BytesMut::with_capacity(65536);
         let last_activity = Arc::new(Mutex::new(Instant::now()));
         let conn_in_flight = Arc::new(AtomicI32::new(0));
 
@@ -444,6 +444,10 @@ impl TarsServer {
             if resp_tx.is_closed() {
                 debug!("Writer closed for {}, stopping reader", addr);
                 break 'read_loop Ok(());
+            }
+
+            if accumulated.capacity() - accumulated.len() < 16384 {
+                accumulated.reserve(65536);
             }
 
             // Compute independent idle deadline (decoupled from read_timeout; disabled if 0)

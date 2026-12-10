@@ -161,6 +161,20 @@ impl RequestPacket {
         }
     }
 
+    /// Encode to a zero-copy [`PacketBuf`] with 4-byte length prefix, moving `self.s_buffer`
+    /// out without copying when `s_buffer.len() >= ZERO_COPY_BODY_THRESHOLD` (keeping all header
+    /// metadata fields intact on `self`).
+    pub fn encode_take_body(&mut self) -> Result<PacketBuf> {
+        if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
+            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
+            self.write_to(&mut buf)?;
+            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+        } else {
+            let body = Bytes::from(std::mem::take(&mut self.s_buffer));
+            self.encode_composite_with_body(body)
+        }
+    }
+
     fn encode_composite_with_body(&self, body: Bytes) -> Result<PacketBuf> {
         let mut head_buf = Buffer::with_length_prefix(128);
         head_buf.write_int16(self.i_version, 1)?;
@@ -403,6 +417,20 @@ impl ResponsePacket {
             let total_len = head_buf.len() + body.len() + tail.len();
             let head = head_buf.finish_with_explicit_length_bytes(total_len);
             Ok(PacketBuf::composite(head, body, tail))
+        }
+    }
+
+    /// Encode to a zero-copy [`PacketBuf`] with 4-byte length prefix, moving `self.s_buffer`
+    /// out without copying when `s_buffer.len() >= ZERO_COPY_BODY_THRESHOLD` (keeping all header
+    /// metadata fields intact on `self`).
+    pub fn encode_take_body(&mut self) -> Result<PacketBuf> {
+        if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
+            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
+            self.write_to(&mut buf)?;
+            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+        } else {
+            let body = Bytes::from(std::mem::take(&mut self.s_buffer));
+            self.encode_composite_with_body(body)
         }
     }
 

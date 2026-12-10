@@ -598,7 +598,7 @@ pub mod demo {
         }
 
         pub async fn draw_with_context(&self, ctx: Context, input: Shape, repeats: i32, req_context: &mut HashMap<String, String>, req_status: &mut HashMap<String, String>) -> Result<Shape> {
-            let mut __buf = Buffer::new();
+            let mut __buf = Buffer::with_capacity(256);
             input.encode(&mut __buf, 1)?;
             repeats.encode(&mut __buf, 2)?;
             let mut __send_ctx = ctx.req_context();
@@ -609,7 +609,7 @@ pub mod demo {
             for (__k, __v) in req_status.iter() {
                 __send_status.insert(__k.clone(), __v.clone());
             }
-            let __resp = self.proxy.invoke(ctx.clone(), "draw", __buf.to_bytes(), __send_status, __send_ctx).await?;
+            let __resp = self.proxy.invoke(ctx.clone(), "draw", __buf.into_vec(), __send_status, __send_ctx).await?;
             ctx.set_res_status(__resp.status.clone());
             ctx.set_res_context(__resp.context.clone());
             *req_status = __resp.status.clone();
@@ -627,14 +627,14 @@ pub mod demo {
         }
 
         pub async fn draw_oneway_with_context(&self, ctx: Context, input: Shape, repeats: i32, req_context: HashMap<String, String>, req_status: HashMap<String, String>) -> Result<()> {
-            let mut __buf = Buffer::new();
+            let mut __buf = Buffer::with_capacity(256);
             input.encode(&mut __buf, 1)?;
             repeats.encode(&mut __buf, 2)?;
             let mut __send_ctx = ctx.req_context();
             __send_ctx.extend(req_context);
             let mut __send_status = ctx.req_status();
             __send_status.extend(req_status);
-            self.proxy.invoke_oneway(ctx, "draw", __buf.to_bytes(), __send_status, __send_ctx).await
+            self.proxy.invoke_oneway(ctx, "draw", __buf.into_vec(), __send_status, __send_ctx).await
         }
 
         pub async fn count(&self, ctx: Context, values: Vec<i32>) -> Result<(i32, Vec<i32>)> {
@@ -644,7 +644,7 @@ pub mod demo {
         }
 
         pub async fn count_with_context(&self, ctx: Context, values: Vec<i32>, req_context: &mut HashMap<String, String>, req_status: &mut HashMap<String, String>) -> Result<(i32, Vec<i32>)> {
-            let mut __buf = Buffer::new();
+            let mut __buf = Buffer::with_capacity(256);
             __buf.write_head(TarsType::List, 1)?;
             __buf.write_int32(values.len() as i32, 0)?;
             for __item_0 in values.iter() {
@@ -664,7 +664,7 @@ pub mod demo {
             for (__k, __v) in req_status.iter() {
                 __send_status.insert(__k.clone(), __v.clone());
             }
-            let __resp = self.proxy.invoke(ctx.clone(), "count", __buf.to_bytes(), __send_status, __send_ctx).await?;
+            let __resp = self.proxy.invoke(ctx.clone(), "count", __buf.into_vec(), __send_status, __send_ctx).await?;
             ctx.set_res_status(__resp.status.clone());
             ctx.set_res_context(__resp.context.clone());
             *req_status = __resp.status.clone();
@@ -693,7 +693,7 @@ pub mod demo {
         }
 
         pub async fn count_oneway_with_context(&self, ctx: Context, values: Vec<i32>, req_context: HashMap<String, String>, req_status: HashMap<String, String>) -> Result<()> {
-            let mut __buf = Buffer::new();
+            let mut __buf = Buffer::with_capacity(256);
             __buf.write_head(TarsType::List, 1)?;
             __buf.write_int32(values.len() as i32, 0)?;
             for __item_0 in values.iter() {
@@ -709,7 +709,7 @@ pub mod demo {
             __send_ctx.extend(req_context);
             let mut __send_status = ctx.req_status();
             __send_status.extend(req_status);
-            self.proxy.invoke_oneway(ctx, "count", __buf.to_bytes(), __send_status, __send_ctx).await
+            self.proxy.invoke_oneway(ctx, "count", __buf.into_vec(), __send_status, __send_ctx).await
         }
 
         pub async fn noop(&self, ctx: Context) -> Result<()> {
@@ -719,7 +719,7 @@ pub mod demo {
         }
 
         pub async fn noop_with_context(&self, ctx: Context, req_context: &mut HashMap<String, String>, req_status: &mut HashMap<String, String>) -> Result<()> {
-            let mut __buf = Buffer::new();
+            let mut __buf = Buffer::with_capacity(256);
             let mut __send_ctx = ctx.req_context();
             for (__k, __v) in req_context.iter() {
                 __send_ctx.insert(__k.clone(), __v.clone());
@@ -728,7 +728,7 @@ pub mod demo {
             for (__k, __v) in req_status.iter() {
                 __send_status.insert(__k.clone(), __v.clone());
             }
-            let __resp = self.proxy.invoke(ctx.clone(), "noop", __buf.to_bytes(), __send_status, __send_ctx).await?;
+            let __resp = self.proxy.invoke(ctx.clone(), "noop", __buf.into_vec(), __send_status, __send_ctx).await?;
             ctx.set_res_status(__resp.status.clone());
             ctx.set_res_context(__resp.context.clone());
             *req_status = __resp.status.clone();
@@ -744,12 +744,12 @@ pub mod demo {
         }
 
         pub async fn noop_oneway_with_context(&self, ctx: Context, req_context: HashMap<String, String>, req_status: HashMap<String, String>) -> Result<()> {
-            let mut __buf = Buffer::new();
+            let mut __buf = Buffer::with_capacity(256);
             let mut __send_ctx = ctx.req_context();
             __send_ctx.extend(req_context);
             let mut __send_status = ctx.req_status();
             __send_status.extend(req_status);
-            self.proxy.invoke_oneway(ctx, "noop", __buf.to_bytes(), __send_status, __send_ctx).await
+            self.proxy.invoke_oneway(ctx, "noop", __buf.into_vec(), __send_status, __send_ctx).await
         }
     }
 
@@ -826,20 +826,20 @@ pub mod demo {
                     let __ret = inner.draw(ctx, input, repeats).await?;
                     match __req.i_version {
                         consts::TARS_VERSION => {
-                            let mut __out = Buffer::new();
+                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));
                             __ret.encode(&mut __out, 0)?;
-                            __out.to_bytes()
+                            __out.into_vec()
                         }
                         consts::TUP_VERSION => {
                             let mut __rsp_tup = UniAttribute::new();
                             let mut __ret_buf = Buffer::new();
                             __ret.encode(&mut __ret_buf, 0)?;
-                            let __ret_bytes = __ret_buf.to_bytes();
+                            let __ret_bytes = __ret_buf.into_vec();
                             __rsp_tup.put_buffer("", __ret_bytes.clone());
                             __rsp_tup.put_buffer("tars_ret", __ret_bytes);
-                            let mut __out = Buffer::new();
+                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));
                             __rsp_tup.encode(&mut __out)?;
-                            __out.to_bytes()
+                            __out.into_vec()
                         }
                         consts::JSON_VERSION => {
                             let mut __s = String::from("{");
@@ -897,20 +897,20 @@ pub mod demo {
                     let (__ret, __out_doubled) = inner.count(ctx, values).await?;
                     match __req.i_version {
                         consts::TARS_VERSION => {
-                            let mut __out = Buffer::new();
+                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));
                             __ret.encode(&mut __out, 0)?;
                             __out.write_head(TarsType::List, 2)?;
                             __out.write_int32(__out_doubled.len() as i32, 0)?;
                             for __item_0 in __out_doubled.iter() {
                                 __item_0.encode(&mut __out, 0)?;
                             }
-                            __out.to_bytes()
+                            __out.into_vec()
                         }
                         consts::TUP_VERSION => {
                             let mut __rsp_tup = UniAttribute::new();
                             let mut __ret_buf = Buffer::new();
                             __ret.encode(&mut __ret_buf, 0)?;
-                            let __ret_bytes = __ret_buf.to_bytes();
+                            let __ret_bytes = __ret_buf.into_vec();
                             __rsp_tup.put_buffer("", __ret_bytes.clone());
                             __rsp_tup.put_buffer("tars_ret", __ret_bytes);
                             let mut __pbuf = Buffer::new();
@@ -919,10 +919,10 @@ pub mod demo {
                             for __item_0 in __out_doubled.iter() {
                                 __item_0.encode(&mut __pbuf, 0)?;
                             }
-                            __rsp_tup.put_buffer("doubled", __pbuf.to_bytes());
-                            let mut __out = Buffer::new();
+                            __rsp_tup.put_buffer("doubled", __pbuf.into_vec());
+                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));
                             __rsp_tup.encode(&mut __out)?;
-                            __out.to_bytes()
+                            __out.into_vec()
                         }
                         consts::JSON_VERSION => {
                             let mut __s = String::from("{");
@@ -945,14 +945,14 @@ pub mod demo {
                     let () = inner.noop(ctx).await?;
                     match __req.i_version {
                         consts::TARS_VERSION => {
-                            let mut __out = Buffer::new();
-                            __out.to_bytes()
+                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));
+                            __out.into_vec()
                         }
                         consts::TUP_VERSION => {
                             let mut __rsp_tup = UniAttribute::new();
-                            let mut __out = Buffer::new();
+                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));
                             __rsp_tup.encode(&mut __out)?;
-                            __out.to_bytes()
+                            __out.into_vec()
                         }
                         consts::JSON_VERSION => {
                             let mut __s = String::from("{");
