@@ -19,6 +19,8 @@
 
 // Sub-module re-exports — preserve `tars::<module>::...` paths and expose new framework modules.
 pub use tars_core::{codec, consts, context, error};
+#[cfg(feature = "mimalloc")]
+pub use mimalloc::MiMalloc;
 pub use tars_protocol::{endpoint, protocol};
 pub use tars_registry::{adapter, logger, registry, stat};
 pub use tars_rpc::{application, communicator, servant, services, tarsprotocol};

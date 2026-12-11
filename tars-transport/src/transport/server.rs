@@ -1,12 +1,25 @@
 //! Tars server transport implementation (TCP, TLS, and UDP)
 //!
 //! Aligns with `TarsGo/tars/transport/tarsserver.go`, `tcphandler.go`, and `udphandler.go`.
+//!
+//! ## High-Performance Single-Task Optimistic Inline Poll Architecture
+//! Each TCP/TLS connection runs a single driver task that owns both `read_half` and `write_half`:
+//! - Incoming frames are parsed in batches (up to `MAX_PACKET_BATCH` / 128 KiB).
+//! - Each frame's owned `'static` invocation future is polled **once synchronously** inline:
+//!   - Fast requests returning `Poll::Ready` bypass `tokio::spawn`, `mpsc`, timer wheel
+//!     registration, and `Context` reallocation completely, coalescing directly into a single
+//!     `write_vectored` (`writev`) batch.
+//!   - Slow / async requests returning `Poll::Pending` are immediately promoted to `tokio::spawn`
+//!     with `handle_timeout` and deliver their response back through the connection's `mpsc`
+//!     channel so slow requests never block subsequent frames on the same connection.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::task::{Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -20,14 +33,31 @@ use tracing::{debug, error, info, warn};
 use tars_core::codec::{PackageStatus, PacketBuf};
 use tars_core::{consts, Context, Result, TarsError};
 
-use crate::filter::now_unix_ms;
 use super::grace::{
     apply_tcp_socket_options, create_tcp_listener, create_udp_socket, unregister_listen_fd,
 };
 use super::{write_packet_batch, ServerProtocolHandler, TarsServerConfig, MAX_PACKET_BATCH};
+use crate::filter::now_unix_ms;
 
 /// Maximum UDP datagram payload size
 const UDP_BUF_SIZE: usize = 65535;
+/// Maximum buffered inline response bytes before flushing `write_vectored`
+const MAX_INLINE_BATCH_BYTES: usize = 128 * 1024;
+
+/// Safe zero-cost no-op `Waker` used for optimistic single synchronous inline polling.
+/// If a future returns `Poll::Pending`, it is immediately promoted to `tokio::spawn` whose
+/// first poll registers the spawned task's real `Waker` per Rust's `Future::poll` contract.
+struct NoopWake;
+
+impl Wake for NoopWake {
+    fn wake(self: Arc<Self>) {}
+    fn wake_by_ref(self: &Arc<Self>) {}
+}
+
+fn noop_waker() -> &'static Waker {
+    static WAKER: OnceLock<Waker> = OnceLock::new();
+    WAKER.get_or_init(|| Waker::from(Arc::new(NoopWake)))
+}
 
 /// Apply an optional timeout: `Duration::ZERO` means no deadline (matching TarsGo).
 async fn optional_timeout<F: Future>(
@@ -39,6 +69,24 @@ async fn optional_timeout<F: Future>(
     } else {
         tokio::time::timeout(dur, fut).await
     }
+}
+
+/// Update a monotonic millisecond timestamp atomic only when the millisecond value advances,
+/// avoiding cross-core cache-line bouncing on hot paths while keeping 1ms resolution.
+#[inline]
+fn touch_atomic_ms(slot: &AtomicU64, epoch: Instant, now: Instant) {
+    let ms = now.saturating_duration_since(epoch).as_millis() as u64;
+    if slot.load(Ordering::Relaxed) != ms {
+        slot.store(ms, Ordering::Relaxed);
+    }
+}
+
+/// Compute elapsed time since the timestamp stored in `slot` relative to `epoch`.
+#[inline]
+fn elapsed_since_atomic_ms(slot: &AtomicU64, epoch: Instant) -> Duration {
+    let last_ms = slot.load(Ordering::Relaxed);
+    let now_ms = epoch.elapsed().as_millis() as u64;
+    Duration::from_millis(now_ms.saturating_sub(last_ms))
 }
 
 /// RAII guard to ensure `num_conn` is decremented even on panic or early return
@@ -63,6 +111,16 @@ impl Drop for InvokeGuard {
             c.fetch_sub(1, Ordering::AcqRel);
         }
         self.server.num_invoke.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Stack guard for `max_invoke` accounting during synchronous inline polling (disarmed if
+/// transferred to `InvokeGuard` upon `Poll::Pending`).
+struct InlineInvokeGuard<'a>(&'a AtomicI32);
+
+impl Drop for InlineInvokeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -96,8 +154,10 @@ pub struct TarsServer {
     num_conn: AtomicI32,
     /// Number of active invokes
     num_invoke: AtomicI32,
-    /// Last invoke time across server (used by `is_zombie`)
-    last_invoke: Mutex<Instant>,
+    /// Monotonic epoch base for lock-free millisecond timestamps
+    epoch: Instant,
+    /// Last invoke timestamp in milliseconds since `epoch` (used by `is_zombie`)
+    last_invoke_ms: AtomicU64,
     /// Monotonic connection ID generator
     next_conn_id: AtomicU64,
     /// Active TCP/TLS connections for broadcasting `get_close_msg()` on shutdown
@@ -115,11 +175,17 @@ impl TarsServer {
             closed: AtomicBool::new(false),
             num_conn: AtomicI32::new(0),
             num_invoke: AtomicI32::new(0),
-            last_invoke: Mutex::new(Instant::now()),
+            epoch: Instant::now(),
+            last_invoke_ms: AtomicU64::new(0),
             next_conn_id: AtomicU64::new(1),
             active_conns: Mutex::new(HashMap::new()),
             shutdown_notify: Notify::new(),
         })
+    }
+
+    #[inline]
+    fn touch_last_invoke(&self, now: Instant) {
+        touch_atomic_ms(&self.last_invoke_ms, self.epoch, now);
     }
 
     /// Return server configuration (matching TarsGo `GetConfig`)
@@ -175,8 +241,9 @@ impl TarsServer {
                     if n == 0 {
                         continue;
                     }
-                    let pkg = buf[..n].to_vec();
+                    let pkg = bytes::Bytes::copy_from_slice(&buf[..n]);
                     let recv_pkg_ts = now_unix_ms();
+                    let now_inst = Instant::now();
 
                     // Enforce max_invoke only when > 0 (0 = unlimited, matching TarsGo)
                     let prev = self.num_invoke.fetch_add(1, Ordering::AcqRel);
@@ -197,7 +264,7 @@ impl TarsServer {
                         continue;
                     }
 
-                    *self.last_invoke.lock() = Instant::now();
+                    self.touch_last_invoke(now_inst);
 
                     let server = Arc::clone(&self);
                     let sock = Arc::clone(&socket);
@@ -207,25 +274,29 @@ impl TarsServer {
                             conn_in_flight: None,
                         };
 
-                        let mut ctx = Context::new();
-                        ctx.set_client_ip(peer_addr.ip().to_string());
-                        ctx.set_client_port(peer_addr.port());
-                        ctx.set_recv_pkg_ts(recv_pkg_ts);
+                        let client_ip: Arc<str> = Arc::from(peer_addr.ip().to_string());
+                        let mut ctx = Context::new_server(
+                            client_ip,
+                            peer_addr.port(),
+                            recv_pkg_ts,
+                            now_inst,
+                        );
 
                         let response = optional_timeout(
                             server.config.handle_timeout,
-                            server.protocol.invoke(&mut ctx, &pkg),
+                            server.protocol.invoke_packet_bytes(&mut ctx, pkg.clone()),
                         )
                         .await
-                        .unwrap_or_else(|_| server.protocol.invoke_timeout(&pkg));
+                        .unwrap_or_else(|_| PacketBuf::from(server.protocol.invoke_timeout(&pkg)));
 
-                        if ctx.packet_type() == consts::TARS_ONEWAY || response.is_empty() {
+                        if ctx.packet_type_mut() == consts::TARS_ONEWAY || response.is_empty() {
                             return;
                         }
 
+                        let bytes = response.to_bytes();
                         if let Err(e) = optional_timeout(
                             server.config.write_timeout,
-                            sock.send_to(&response, peer_addr),
+                            sock.send_to(&bytes, peer_addr),
                         )
                         .await
                         {
@@ -364,9 +435,9 @@ impl TarsServer {
             .await
     }
 
-    /// Handle connection with concurrent request dispatch, dedicated writer task,
-    /// per-connection invoke counter + idle timeout, graceful `_reconnect_` broadcast,
-    /// and zero-copy BytesMut framing.
+    /// Single-task connection driver with optimistic inline polling, batched scatter-gather
+    /// `write_vectored` (`writev`), automatic promotion of `Poll::Pending` futures to
+    /// `tokio::spawn`, lock-free activity tracking, and graceful `_reconnect_` drain.
     async fn handle_connection_generic<R, W>(
         self: Arc<Self>,
         mut read_half: R,
@@ -380,6 +451,10 @@ impl TarsServer {
         let queue_cap = self.config.queue_cap.clamp(64, 10_000_000);
         let (resp_tx, mut resp_rx) = mpsc::channel::<PacketBuf>(queue_cap);
         let write_timeout = self.config.write_timeout;
+        let handle_timeout = self.config.handle_timeout;
+        let read_timeout = self.config.read_timeout;
+        let idle_timeout = self.config.idle_timeout;
+        let max_invoke = self.config.max_invoke;
 
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let close_sent = Arc::new(AtomicBool::new(false));
@@ -391,226 +466,394 @@ impl TarsServer {
             },
         );
 
-        // Dedicated writer task using batched scatter-gather `write_vectored` (`writev`) so
-        // multiple concurrent responses flush in one syscall and large `Composite` responses
-        // avoid copying their payload buffer.
-        let writer_handle = tokio::spawn(async move {
-            let mut batch: Vec<PacketBuf> = Vec::with_capacity(MAX_PACKET_BATCH);
-            while let Some(first) = resp_rx.recv().await {
-                batch.clear();
-                batch.push(first);
-                while batch.len() < MAX_PACKET_BATCH {
-                    match resp_rx.try_recv() {
-                        Ok(next) => batch.push(next),
-                        Err(_) => break,
-                    }
-                }
-                match optional_timeout(write_timeout, write_packet_batch(&mut write_half, &mut batch))
-                    .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        debug!("Write I/O error to {}: {}", addr, e);
-                        break;
-                    }
-                    Err(_) => {
-                        warn!("Write timeout to {}, closing connection", addr);
-                        break;
-                    }
-                }
-            }
-            let _ = write_half.shutdown().await;
-        });
-
+        let client_ip: Arc<str> = Arc::from(addr.ip().to_string());
+        let client_port = addr.port();
         let mut accumulated = BytesMut::with_capacity(65536);
-        let last_activity = Arc::new(Mutex::new(Instant::now()));
+        let mut inline_batch: Vec<PacketBuf> = Vec::with_capacity(MAX_PACKET_BATCH);
+        let mut reusable_ctx: Option<Context> = None;
+
+        let last_activity_ms = Arc::new(AtomicU64::new(
+            self.epoch.elapsed().as_millis() as u64,
+        ));
         let conn_in_flight = Arc::new(AtomicI32::new(0));
 
-        let send_close_once = |tx: &mpsc::Sender<PacketBuf>| {
+        // Reuse ONE Sleep allocation for idle timeout checks across the entire connection lifetime
+        // instead of allocating and registering a fresh timer on every read iteration.
+        let mut idle_sleep: Option<Pin<Box<tokio::time::Sleep>>> = if idle_timeout.is_zero() {
+            None
+        } else {
+            Some(Box::pin(tokio::time::sleep(idle_timeout)))
+        };
+
+        let mut read_sleep: Option<Pin<Box<tokio::time::Sleep>>> = if read_timeout.is_zero() {
+            None
+        } else {
+            Some(Box::pin(tokio::time::sleep(read_timeout)))
+        };
+
+        let send_close_once = |tx: &mpsc::Sender<PacketBuf>, batch: &mut Vec<PacketBuf>| {
             if !close_sent.swap(true, Ordering::AcqRel) {
                 let close_msg = self.protocol.get_close_msg();
                 if !close_msg.is_empty() {
-                    let _ = tx.try_send(PacketBuf::from(close_msg));
+                    let pkt = PacketBuf::from(close_msg);
+                    batch.push(pkt);
                 }
             }
+            let _ = tx;
         };
 
-        let read_result: Result<()> = 'read_loop: loop {
+        let read_result: Result<()> = 'conn_loop: loop {
             if self.closed.load(Ordering::Acquire) {
-                send_close_once(&resp_tx);
-                break 'read_loop Ok(());
-            }
-
-            if resp_tx.is_closed() {
-                debug!("Writer closed for {}, stopping reader", addr);
-                break 'read_loop Ok(());
+                send_close_once(&resp_tx, &mut inline_batch);
+                break 'conn_loop Ok(());
             }
 
             if accumulated.capacity() - accumulated.len() < 16384 {
                 accumulated.reserve(65536);
             }
 
-            // Compute independent idle deadline (decoupled from read_timeout; disabled if 0)
-            let idle_sleep = async {
-                if self.config.idle_timeout.is_zero() {
-                    std::future::pending::<()>().await;
-                } else {
-                    let elapsed = last_activity.lock().elapsed();
-                    let wait = if elapsed >= self.config.idle_timeout {
-                        // In-flight request or partial buffer kept us alive; poll periodically
-                        self.config
-                            .idle_timeout
-                            .min(Duration::from_millis(100))
-                            .max(Duration::from_millis(10))
-                    } else {
-                        self.config.idle_timeout - elapsed
-                    };
-                    tokio::time::sleep(wait).await;
-                }
-            };
+            if let Some(ref mut rs) = read_sleep {
+                rs.as_mut().reset(tokio::time::Instant::now() + read_timeout);
+            }
 
-            enum SelectEvent {
+            enum ConnEvent {
                 Shutdown,
-                Read(
-                    std::result::Result<
-                        std::io::Result<usize>,
-                        tokio::time::error::Elapsed,
-                    >,
-                ),
+                Read(std::io::Result<usize>),
+                ReadTimeout,
+                SlowResponseReady,
+                SlowResponseClosed,
                 IdleTick,
             }
 
             let event = tokio::select! {
-                _ = self.shutdown_notify.notified() => SelectEvent::Shutdown,
-                res = optional_timeout(self.config.read_timeout, read_half.read_buf(&mut accumulated)) => SelectEvent::Read(res),
-                _ = idle_sleep => SelectEvent::IdleTick,
+                biased;
+                _ = self.shutdown_notify.notified() => ConnEvent::Shutdown,
+                res = read_half.read_buf(&mut accumulated) => ConnEvent::Read(res),
+                maybe_rsp = resp_rx.recv() => match maybe_rsp {
+                    Some(first) => {
+                        inline_batch.clear();
+                        inline_batch.push(first);
+                        ConnEvent::SlowResponseReady
+                    }
+                    None => ConnEvent::SlowResponseClosed,
+                },
+                _ = async {
+                    match read_sleep.as_mut() {
+                        Some(s) => s.as_mut().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => ConnEvent::ReadTimeout,
+                _ = async {
+                    match idle_sleep.as_mut() {
+                        Some(s) => s.as_mut().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => ConnEvent::IdleTick,
             };
 
             match event {
-                SelectEvent::Shutdown => {
-                    send_close_once(&resp_tx);
-                    break 'read_loop Ok(());
+                ConnEvent::Shutdown => {
+                    send_close_once(&resp_tx, &mut inline_batch);
+                    break 'conn_loop Ok(());
                 }
-                SelectEvent::IdleTick => {
-                    // Only close idle connection when buffer is empty AND no in-flight invokes on this conn
-                    // (matching TarsGo tcphandler.go:246)
+                ConnEvent::SlowResponseReady => {
+                    while inline_batch.len() < MAX_PACKET_BATCH {
+                        match resp_rx.try_recv() {
+                            Ok(next) => inline_batch.push(next),
+                            Err(_) => break,
+                        }
+                    }
+                    match optional_timeout(
+                        write_timeout,
+                        write_packet_batch(&mut write_half, &mut inline_batch),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            debug!("Write I/O error to {}: {}", addr, e);
+                            break 'conn_loop Ok(());
+                        }
+                        Err(_) => {
+                            warn!("Write timeout to {}, closing connection", addr);
+                            break 'conn_loop Ok(());
+                        }
+                    }
+                    inline_batch.clear();
+                }
+                ConnEvent::SlowResponseClosed => {
+                    break 'conn_loop Ok(());
+                }
+                ConnEvent::IdleTick => {
+                    let elapsed = elapsed_since_atomic_ms(&last_activity_ms, self.epoch);
                     if accumulated.is_empty()
                         && conn_in_flight.load(Ordering::Acquire) == 0
-                        && last_activity.lock().elapsed() >= self.config.idle_timeout
+                        && elapsed >= idle_timeout
                     {
                         debug!("Connection idle from {}, closing", addr);
-                        break 'read_loop Ok(());
+                        break 'conn_loop Ok(());
+                    }
+                    if let Some(ref mut s) = idle_sleep {
+                        let next_wait = if elapsed >= idle_timeout {
+                            idle_timeout
+                                .min(Duration::from_millis(100))
+                                .max(Duration::from_millis(10))
+                        } else {
+                            idle_timeout - elapsed
+                        };
+                        s.as_mut().reset(tokio::time::Instant::now() + next_wait);
                     }
                 }
-                SelectEvent::Read(Ok(Ok(0))) => {
-                    debug!("Connection closed by {}", addr);
-                    break 'read_loop Ok(());
+                ConnEvent::ReadTimeout => {
+                    if !idle_timeout.is_zero()
+                        && accumulated.is_empty()
+                        && conn_in_flight.load(Ordering::Acquire) == 0
+                        && elapsed_since_atomic_ms(&last_activity_ms, self.epoch) >= idle_timeout
+                    {
+                        debug!("Connection idle from {}, closing", addr);
+                        break 'conn_loop Ok(());
+                    }
                 }
-                SelectEvent::Read(Ok(Ok(_n))) => {
-                    *last_activity.lock() = Instant::now();
+                ConnEvent::Read(Ok(0)) => {
+                    debug!("Connection closed by {}", addr);
+                    break 'conn_loop Ok(());
+                }
+                ConnEvent::Read(Ok(_n)) => {
+                    let batch_now = Instant::now();
+                    let batch_unix_ms = now_unix_ms();
+                    touch_atomic_ms(&last_activity_ms, self.epoch, batch_now);
+                    let mut touched_invoke = false;
 
-                    // Parse and dispatch all complete frames in buffer
-                    loop {
-                        let (pkg_len, status) = self.protocol.parse_package(&accumulated);
-                        match status {
-                            PackageStatus::Full => {
-                                let pkg = accumulated.split_to(pkg_len).freeze();
-                                // Stamp recv_pkg_ts immediately upon receiving the package on the socket
-                                let recv_pkg_ts = now_unix_ms();
+                    // Parse complete frames in bounded batches so large pipelined bursts flush
+                    // regularly via `write_vectored` without inflating tail latency.
+                    'parse_batches: loop {
+                        inline_batch.clear();
+                        let mut inline_batch_bytes = 0usize;
+                        let mut hit_batch_limit = false;
 
-                                // Atomic concurrency check (0 = unlimited, matching TarsGo)
-                                let prev = self.num_invoke.fetch_add(1, Ordering::AcqRel);
-                                if self.config.max_invoke > 0 && prev >= self.config.max_invoke {
-                                    self.num_invoke.fetch_sub(1, Ordering::AcqRel);
-                                    warn!(
-                                        "Max invoke limit ({}) reached, sending OVERLOAD to {}",
-                                        self.config.max_invoke, addr
-                                    );
-                                    let overload = self.protocol.invoke_overload(&pkg);
-                                    if !overload.is_empty()
-                                        && resp_tx.try_send(PacketBuf::from(overload)).is_err()
-                                    {
-                                        break;
-                                    }
-                                    continue;
-                                }
+                        loop {
+                            let (pkg_len, status) = self.protocol.parse_package(&accumulated);
+                            match status {
+                                PackageStatus::Full => {
+                                    let pkg = accumulated.split_to(pkg_len).freeze();
 
-                                conn_in_flight.fetch_add(1, Ordering::AcqRel);
-                                *self.last_invoke.lock() = Instant::now();
-
-                                // Spawn concurrent handler for pipelined/multiplexed requests (P1)
-                                let server = Arc::clone(&self);
-                                let tx = resp_tx.clone();
-                                let cif = Arc::clone(&conn_in_flight);
-                                let la = Arc::clone(&last_activity);
-                                tokio::spawn(async move {
-                                    let _guard = InvokeGuard {
-                                        server: Arc::clone(&server),
-                                        conn_in_flight: Some(cif),
+                                    // Enforce max_invoke only when > 0 (0 = unlimited)
+                                    let inline_guard = if max_invoke > 0 {
+                                        let prev = self.num_invoke.fetch_add(1, Ordering::AcqRel);
+                                        if prev >= max_invoke {
+                                            self.num_invoke.fetch_sub(1, Ordering::AcqRel);
+                                            warn!(
+                                                "Max invoke limit ({}) reached, sending OVERLOAD to {}",
+                                                max_invoke, addr
+                                            );
+                                            let overload = self.protocol.invoke_overload(&pkg);
+                                            if !overload.is_empty() {
+                                                inline_batch_bytes += overload.len();
+                                                inline_batch.push(PacketBuf::from(overload));
+                                            }
+                                            if inline_batch.len() >= MAX_PACKET_BATCH
+                                                || inline_batch_bytes >= MAX_INLINE_BATCH_BYTES
+                                            {
+                                                hit_batch_limit = true;
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        Some(InlineInvokeGuard(&self.num_invoke))
+                                    } else {
+                                        None
                                     };
 
-                                    let mut ctx = Context::new();
-                                    ctx.set_client_ip(addr.ip().to_string());
-                                    ctx.set_client_port(addr.port());
-                                    ctx.set_recv_pkg_ts(recv_pkg_ts);
-
-                                    let response = optional_timeout(
-                                        server.config.handle_timeout,
-                                        server.protocol.invoke_packet(&mut ctx, &pkg),
-                                    )
-                                    .await
-                                    .unwrap_or_else(|_| {
-                                        PacketBuf::from(server.protocol.invoke_timeout(&pkg))
-                                    });
-
-                                    *la.lock() = Instant::now();
-
-                                    if ctx.packet_type() != consts::TARS_ONEWAY
-                                        && !response.is_empty()
-                                    {
-                                        let _ = tx.send(response).await;
+                                    if !touched_invoke {
+                                        self.touch_last_invoke(batch_now);
+                                        touched_invoke = true;
                                     }
-                                });
+
+                                    let ctx = match reusable_ctx.take() {
+                                        Some(mut c) => {
+                                            c.reset_for_server(
+                                                &client_ip,
+                                                client_port,
+                                                batch_unix_ms,
+                                                batch_now,
+                                            );
+                                            c
+                                        }
+                                        None => Context::new_server(
+                                            Arc::clone(&client_ip),
+                                            client_port,
+                                            batch_unix_ms,
+                                            batch_now,
+                                        ),
+                                    };
+
+                                    // Keep an O(1) Bytes refcount clone only if handle_timeout > 0
+                                    // needs `pkg` to synthesize a timeout response on Pending timeout.
+                                    let pkg_for_timeout = if handle_timeout.is_zero() {
+                                        None
+                                    } else {
+                                        Some(pkg.clone())
+                                    };
+
+                                    let mut fut =
+                                        Arc::clone(&self.protocol).invoke_packet_owned(ctx, pkg);
+                                    let mut poll_cx = std::task::Context::from_waker(noop_waker());
+
+                                    match fut.as_mut().poll(&mut poll_cx) {
+                                        Poll::Ready((mut done_ctx, response)) => {
+                                            // Fast path: 0 tokio::spawn, 0 mpsc, 0 timer wheel!
+                                            drop(inline_guard);
+                                            if done_ctx.packet_type_mut() != consts::TARS_ONEWAY
+                                                && !response.is_empty()
+                                            {
+                                                inline_batch_bytes += response.len();
+                                                inline_batch.push(response);
+                                            }
+                                            reusable_ctx = Some(done_ctx);
+                                        }
+                                        Poll::Pending => {
+                                            // Slow / async path: seamlessly promote to tokio::spawn
+                                            if let Some(g) = inline_guard {
+                                                // Transfer the already-incremented `num_invoke` into InvokeGuard
+                                                std::mem::forget(g);
+                                            } else {
+                                                self.num_invoke.fetch_add(1, Ordering::AcqRel);
+                                            }
+                                            conn_in_flight.fetch_add(1, Ordering::AcqRel);
+
+                                            let server = Arc::clone(&self);
+                                            let tx = resp_tx.clone();
+                                            let cif = Arc::clone(&conn_in_flight);
+                                            let la = Arc::clone(&last_activity_ms);
+                                            let epoch = self.epoch;
+                                            tokio::spawn(async move {
+                                                let _guard = InvokeGuard {
+                                                    server: Arc::clone(&server),
+                                                    conn_in_flight: Some(cif),
+                                                };
+                                                let (mut done_ctx, response) =
+                                                    match optional_timeout(handle_timeout, fut)
+                                                        .await
+                                                    {
+                                                        Ok((c, r)) => (c, r),
+                                                        Err(_) => {
+                                                            let c = Context::new();
+                                                            let raw = pkg_for_timeout
+                                                                .as_deref()
+                                                                .unwrap_or(&[]);
+                                                            let r = PacketBuf::from(
+                                                                server
+                                                                    .protocol
+                                                                    .invoke_timeout(raw),
+                                                            );
+                                                            (c, r)
+                                                        }
+                                                    };
+                                                touch_atomic_ms(&la, epoch, Instant::now());
+                                                if done_ctx.packet_type_mut() != consts::TARS_ONEWAY
+                                                    && !response.is_empty()
+                                                {
+                                                    let _ = tx.send(response).await;
+                                                }
+                                            });
+                                        }
+                                    }
+
+                                    if inline_batch.len() >= MAX_PACKET_BATCH
+                                        || inline_batch_bytes >= MAX_INLINE_BATCH_BYTES
+                                    {
+                                        hit_batch_limit = true;
+                                        break;
+                                    }
+                                }
+                                PackageStatus::Less => break,
+                                PackageStatus::Error => {
+                                    error!("Package parse error from {}", addr);
+                                    break 'conn_loop Err(TarsError::Protocol(
+                                        "package parse error".into(),
+                                    ));
+                                }
                             }
-                            PackageStatus::Less => break,
-                            PackageStatus::Error => {
-                                error!("Package parse error from {}", addr);
-                                break 'read_loop Err(TarsError::Protocol(
-                                    "package parse error".into(),
-                                ));
+                        }
+
+                        // Coalesce any ready slow-task responses into the same `writev` syscall
+                        while inline_batch.len() < MAX_PACKET_BATCH {
+                            match resp_rx.try_recv() {
+                                Ok(next) => inline_batch.push(next),
+                                Err(_) => break,
                             }
+                        }
+
+                        if !inline_batch.is_empty() {
+                            match optional_timeout(
+                                write_timeout,
+                                write_packet_batch(&mut write_half, &mut inline_batch),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    debug!("Write I/O error to {}: {}", addr, e);
+                                    break 'conn_loop Ok(());
+                                }
+                                Err(_) => {
+                                    warn!("Write timeout to {}, closing connection", addr);
+                                    break 'conn_loop Ok(());
+                                }
+                            }
+                            inline_batch.clear();
+                        }
+
+                        if !hit_batch_limit {
+                            break 'parse_batches;
                         }
                     }
                 }
-                SelectEvent::Read(Ok(Err(e))) => {
+                ConnEvent::Read(Err(e)) => {
                     debug!("Read error from {}: {}", addr, e);
-                    break 'read_loop Ok(());
-                }
-                SelectEvent::Read(Err(_)) => {
-                    // Read timeout elapsed - check idle condition if idle_timeout is enabled
-                    if !self.config.idle_timeout.is_zero()
-                        && accumulated.is_empty()
-                        && conn_in_flight.load(Ordering::Acquire) == 0
-                        && last_activity.lock().elapsed() >= self.config.idle_timeout
-                    {
-                        debug!("Connection idle from {}, closing", addr);
-                        break 'read_loop Ok(());
-                    }
+                    break 'conn_loop Ok(());
                 }
             }
         };
 
-        // Remove from active connection registry and drop reader's sender;
-        // writer exits cleanly once all in-flight spawned handlers drop their clones and flush.
+        // Remove from active connection registry and drop our sender; drain any pending
+        // `_reconnect_` frame and slow-task responses before shutting down `write_half`.
         self.active_conns.lock().remove(&conn_id);
         drop(resp_tx);
 
         let drain_timeout = self.config.gracedown_timeout;
-        let _ = optional_timeout(drain_timeout, writer_handle).await;
+        let _ = optional_timeout(drain_timeout, async {
+            if !inline_batch.is_empty() {
+                if write_packet_batch(&mut write_half, &mut inline_batch)
+                    .await
+                    .is_err()
+                {
+                    let _ = write_half.shutdown().await;
+                    return;
+                }
+                inline_batch.clear();
+            }
+            while let Some(first) = resp_rx.recv().await {
+                inline_batch.clear();
+                inline_batch.push(first);
+                while inline_batch.len() < MAX_PACKET_BATCH {
+                    match resp_rx.try_recv() {
+                        Ok(next) => inline_batch.push(next),
+                        Err(_) => break,
+                    }
+                }
+                if write_packet_batch(&mut write_half, &mut inline_batch)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let _ = write_half.shutdown().await;
+        })
+        .await;
 
-        let ctx = Context::new();
-        ctx.set_client_ip(addr.ip().to_string());
-        ctx.set_client_port(addr.port());
+        let ctx = Context::new_server(client_ip, client_port, now_unix_ms(), Instant::now());
         self.protocol.do_close(&ctx);
 
         read_result
@@ -637,7 +880,7 @@ impl TarsServer {
     pub fn is_zombie(&self, timeout: Duration) -> bool {
         self.config.max_invoke > 0
             && self.num_invoke.load(Ordering::Acquire) >= self.config.max_invoke
-            && self.last_invoke.lock().elapsed() > timeout
+            && elapsed_since_atomic_ms(&self.last_invoke_ms, self.epoch) > timeout
     }
 
     /// Broadcast `protocol.get_close_msg()` (if non-empty) to all currently active TCP connections.

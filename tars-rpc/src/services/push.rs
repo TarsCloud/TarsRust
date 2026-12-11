@@ -112,7 +112,7 @@ impl PushServer {
             i_request_id: 0,
             i_message_type: 0,
             i_ret: consts::TARS_SERVER_SUCCESS,
-            s_buffer: data.to_vec(),
+            s_buffer: bytes::Bytes::copy_from_slice(data),
             status: HashMap::new(),
             s_result_desc: String::new(),
             context: HashMap::new(),
@@ -381,7 +381,7 @@ impl PushServer {
             } else {
                 self.handler.on_request(ctx, &req.s_buffer).await
             };
-            rsp.s_buffer = payload;
+            rsp.s_buffer = payload.into();
         }
 
         if req.c_packet_type == consts::TARS_ONEWAY {
@@ -438,7 +438,7 @@ impl ClientProtocol for PushClientProtocol {
                 return;
             }
             let cb = Arc::clone(&self.callback);
-            let data = rsp.s_buffer;
+            let data = rsp.s_buffer.to_vec();
             // Dispatch asynchronously so a slow user callback never stalls the read loop.
             tokio::spawn(async move {
                 cb(data);
@@ -528,7 +528,7 @@ impl PushClient {
         pkt.c_packet_type = consts::TARS_NORMAL;
         pkt.i_request_id = req_id;
         pkt.s_func_name = func_name.to_string();
-        pkt.s_buffer = payload;
+        pkt.s_buffer = payload.into();
         pkt.i_timeout = timeout.as_millis().min(i32::MAX as u128) as i32;
 
         let encoded = pkt.encode()?;
@@ -542,7 +542,7 @@ impl PushClient {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(rsp))) => {
                 if rsp.is_success() {
-                    Ok(rsp.s_buffer)
+                    Ok(rsp.s_buffer.to_vec())
                 } else {
                     Err(TarsError::server(rsp.i_ret, rsp.s_result_desc))
                 }

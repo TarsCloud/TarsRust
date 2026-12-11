@@ -69,7 +69,7 @@ pub fn build_logger_by_info_request(
         log_obj.to_string()
     };
     req.s_func_name = LOG_LOGGER_BY_INFO.to_string();
-    req.s_buffer = body;
+    req.s_buffer = body.into();
     req.i_timeout = 3000;
     req.c_packet_type = consts::TARS_NORMAL;
     if !context.is_empty() {
@@ -120,7 +120,7 @@ pub fn build_logger_request(
         log_obj.to_string()
     };
     req.s_func_name = LOG_LOGGER.to_string();
-    req.s_buffer = body;
+    req.s_buffer = body.into();
     req.i_timeout = 3000;
     req.c_packet_type = consts::TARS_NORMAL;
     if !context.is_empty() {

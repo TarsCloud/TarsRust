@@ -74,9 +74,11 @@ func (g *Generator) GenerateCode(doc *ast.Document) string {
 
 	// Top-level imports
 	sb.WriteString("use std::collections::HashMap;\n")
+	sb.WriteString("use std::future::Future;\n")
+	sb.WriteString("use std::pin::Pin;\n")
 	sb.WriteString("use std::sync::Arc;\n")
 	sb.WriteString("use async_trait::async_trait;\n")
-	sb.WriteString("use tars_core::{consts, Context, Result, TarsError};\n")
+	sb.WriteString("use tars_core::{consts, Bytes, Context, Result, TarsError};\n")
 	sb.WriteString("use tars_core::codec::{Buffer, PackageStatus, PacketBuf, Reader, TarsDecode, TarsEncode, TarsStruct, TarsType, parse_package};\n")
 	sb.WriteString("use tars_protocol::protocol::{RequestPacket, ResponsePacket, UniAttribute};\n")
 	sb.WriteString("use tars_rpc::servant::ServantProxy;\n")
@@ -686,15 +688,50 @@ func (g *Generator) generateProxyMethods(sb *strings.Builder, op *ast.Operation,
 	}
 	ret := g.formatReturnTuple(op, currentNs)
 
-	// 1. Standard method: delegates to *_with_context using ctx.req_context() / ctx.req_status()
+	// 1. Standard method: fast path avoids redundant Context RwLock/HashMap clones
 	stdParams := append([]string{"&self", "ctx: Context"}, inParamDecls...)
 	sb.WriteString(fmt.Sprintf("        pub async fn %s(%s) -> Result<%s> {\n",
 		methodName, strings.Join(stdParams, ", "), ret))
-	sb.WriteString("            let mut __req_context = ctx.req_context();\n")
-	sb.WriteString("            let mut __req_status = ctx.req_status();\n")
-	fwdArgs := append([]string{"ctx"}, inArgNames...)
-	fwdArgs = append(fwdArgs, "&mut __req_context", "&mut __req_status")
-	sb.WriteString(fmt.Sprintf("            self.%s(%s).await\n", withCtxName, strings.Join(fwdArgs, ", ")))
+	g.emitProxyRouteKey(sb, "            ", op, currentNs)
+	g.emitProxyRequestEncode(sb, "            ", op, currentNs)
+	sb.WriteString(fmt.Sprintf("            let __resp = self.proxy.invoke(ctx.clone(), %q, __buf.into_bytes(), HashMap::new(), HashMap::new()).await?;\n", op.Name))
+	sb.WriteString("            if !__resp.status.is_empty() {\n")
+	sb.WriteString("                ctx.set_res_status(__resp.status);\n")
+	sb.WriteString("            }\n")
+	sb.WriteString("            if !__resp.context.is_empty() {\n")
+	sb.WriteString("                ctx.set_res_context(__resp.context);\n")
+	sb.WriteString("            }\n")
+	sb.WriteString("            let mut __reader = Reader::new(&__resp.s_buffer);\n")
+	{
+		hasReturn := !isVoid(op.ReturnType)
+		if hasReturn {
+			g.emitDecodeLet(sb, "            ", "__ret", "__reader", false, op.ReturnType, 0, true, currentNs, "")
+		}
+		tag := 0
+		var outVars []string
+		for _, p := range op.Params {
+			tag++
+			if !p.IsOut {
+				continue
+			}
+			varName := "__out_" + toSnakeCase(p.Name)
+			outVars = append(outVars, varName)
+			g.emitDecodeLet(sb, "            ", varName, "__reader", false, p.Type, tag, true, currentNs, "")
+		}
+		var parts []string
+		if hasReturn {
+			parts = append(parts, "__ret")
+		}
+		parts = append(parts, outVars...)
+		switch len(parts) {
+		case 0:
+			sb.WriteString("            Ok(())\n")
+		case 1:
+			sb.WriteString(fmt.Sprintf("            Ok(%s)\n", parts[0]))
+		default:
+			sb.WriteString(fmt.Sprintf("            Ok((%s))\n", strings.Join(parts, ", ")))
+		}
+	}
 	sb.WriteString("        }\n\n")
 
 	// 2. *_with_context: sends explicit context/status maps (merged with Context), writes back response status/context
@@ -704,19 +741,17 @@ func (g *Generator) generateProxyMethods(sb *strings.Builder, op *ast.Operation,
 		withCtxName, strings.Join(ctxParams, ", "), ret))
 	g.emitProxyRouteKey(sb, "            ", op, currentNs)
 	g.emitProxyRequestEncode(sb, "            ", op, currentNs)
-	sb.WriteString("            let mut __send_ctx = ctx.req_context();\n")
-	sb.WriteString("            for (__k, __v) in req_context.iter() {\n")
-	sb.WriteString("                __send_ctx.insert(__k.clone(), __v.clone());\n")
+	sb.WriteString("            let __send_ctx = if req_context.is_empty() { HashMap::new() } else { req_context.clone() };\n")
+	sb.WriteString("            let __send_status = if req_status.is_empty() { HashMap::new() } else { req_status.clone() };\n")
+	sb.WriteString(fmt.Sprintf("            let __resp = self.proxy.invoke(ctx.clone(), %q, __buf.into_bytes(), __send_status, __send_ctx).await?;\n", op.Name))
+	sb.WriteString("            if !__resp.status.is_empty() {\n")
+	sb.WriteString("                ctx.set_res_status(__resp.status.clone());\n")
 	sb.WriteString("            }\n")
-	sb.WriteString("            let mut __send_status = ctx.req_status();\n")
-	sb.WriteString("            for (__k, __v) in req_status.iter() {\n")
-	sb.WriteString("                __send_status.insert(__k.clone(), __v.clone());\n")
+	sb.WriteString("            if !__resp.context.is_empty() {\n")
+	sb.WriteString("                ctx.set_res_context(__resp.context.clone());\n")
 	sb.WriteString("            }\n")
-	sb.WriteString(fmt.Sprintf("            let __resp = self.proxy.invoke(ctx.clone(), %q, __buf.into_vec(), __send_status, __send_ctx).await?;\n", op.Name))
-	sb.WriteString("            ctx.set_res_status(__resp.status.clone());\n")
-	sb.WriteString("            ctx.set_res_context(__resp.context.clone());\n")
-	sb.WriteString("            *req_status = __resp.status.clone();\n")
-	sb.WriteString("            *req_context = __resp.context.clone();\n")
+	sb.WriteString("            *req_status = __resp.status;\n")
+	sb.WriteString("            *req_context = __resp.context;\n")
 	sb.WriteString("            let mut __reader = Reader::new(&__resp.s_buffer);\n")
 
 	hasReturn := !isVoid(op.ReturnType)
@@ -771,7 +806,7 @@ func (g *Generator) generateProxyMethods(sb *strings.Builder, op *ast.Operation,
 	sb.WriteString("            __send_ctx.extend(req_context);\n")
 	sb.WriteString("            let mut __send_status = ctx.req_status();\n")
 	sb.WriteString("            __send_status.extend(req_status);\n")
-	sb.WriteString(fmt.Sprintf("            self.proxy.invoke_oneway(ctx, %q, __buf.into_vec(), __send_status, __send_ctx).await\n", op.Name))
+	sb.WriteString("            self.proxy.invoke_oneway(ctx, " + fmt.Sprintf("%q", op.Name) + ", __buf.into_bytes(), __send_status, __send_ctx).await\n")
 	sb.WriteString("        }\n")
 }
 
@@ -814,7 +849,24 @@ func (g *Generator) routeKeyHashExpr(argName string, t ast.Type, currentNs strin
 // emitProxyRequestEncode encodes all parameters (both in and default out params)
 // at their 1-based tags, matching TarsGo gen_go.go:1086-1101.
 func (g *Generator) emitProxyRequestEncode(sb *strings.Builder, indent string, op *ast.Operation, currentNs string) {
-	sb.WriteString(indent + "let mut __buf = Buffer::with_capacity(256);\n")
+	capExpr := "64usize"
+	for _, p := range op.Params {
+		if p.IsOut {
+			continue
+		}
+		argName := g.toRustFieldName(p.Name)
+		switch pt := p.Type.(type) {
+		case *ast.BuiltinType:
+			if pt.Kind == ast.KindString {
+				capExpr += fmt.Sprintf(" + %s.len()", argName)
+			}
+		case *ast.VectorType:
+			if isAnyByte(pt.ElementType) {
+				capExpr += fmt.Sprintf(" + %s.len()", argName)
+			}
+		}
+	}
+	sb.WriteString(fmt.Sprintf("%slet mut __buf = Buffer::with_capacity(%s);\n", indent, capExpr))
 	tag := 0
 	for _, p := range op.Params {
 		tag++
@@ -871,82 +923,83 @@ func (g *Generator) generateServantImpl(sb *strings.Builder, iface *ast.Interfac
 	}
 	sb.WriteString("                __other => return Err(TarsError::ServerError { code: consts::TARS_SERVER_NO_FUNC_ERR, message: format!(\"unknown method: {}\", __other) }),\n")
 	sb.WriteString("            };\n")
-	sb.WriteString("            Ok(ResponsePacket::success(__req.i_request_id, __out_bytes).with_meta(\n")
-	sb.WriteString("                __req.i_version,\n")
-	sb.WriteString("                __req.c_packet_type,\n")
-	sb.WriteString("                0,\n")
-	sb.WriteString("                ctx.res_status(),\n")
-	sb.WriteString("                ctx.res_context(),\n")
-	sb.WriteString("            ))\n")
-	sb.WriteString("        }\n")
-	sb.WriteString("    }\n\n")
-
-	sb.WriteString("    #[async_trait]\n")
-	sb.WriteString(fmt.Sprintf("    impl<T: %s> ServerProtocolHandler for %s<T> {\n", ifaceName, servantName))
-	sb.WriteString("        fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {\n")
-	sb.WriteString("            parse_package(buff)\n")
+	sb.WriteString("            let mut __rsp = ResponsePacket::success(__req.i_request_id, __out_bytes);\n")
+	sb.WriteString("            __rsp.i_version = __req.i_version;\n")
+	sb.WriteString("            __rsp.c_packet_type = __req.c_packet_type;\n")
+	sb.WriteString("            ctx.merge_response_meta_mut(&mut __rsp.status, &mut __rsp.context);\n")
+	sb.WriteString("            Ok(__rsp)\n")
 	sb.WriteString("        }\n\n")
 
-	sb.WriteString("        async fn invoke(&self, ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {\n")
-	sb.WriteString("            self.invoke_packet(ctx, pkg).await.to_vec()\n")
-	sb.WriteString("        }\n\n")
-
-	sb.WriteString("        async fn invoke_packet(&self, ctx: &mut Context, pkg: &[u8]) -> PacketBuf {\n")
-	sb.WriteString("            let __req = match RequestPacket::decode_framed(pkg) {\n")
+	sb.WriteString("        async fn __invoke_packet_bytes(&self, ctx: &mut Context, pkg: Bytes) -> PacketBuf {\n")
+	sb.WriteString("            let __req = match RequestPacket::decode_framed_bytes(pkg) {\n")
 	sb.WriteString("                Ok(r) => r,\n")
 	sb.WriteString("                Err(e) => {\n")
 	sb.WriteString("                    return ResponsePacket::error(0, consts::TARS_SERVER_DECODE_ERR, &e.to_string())\n")
 	sb.WriteString("                        .encode_into_packet().unwrap_or_default();\n")
 	sb.WriteString("                }\n")
 	sb.WriteString("            };\n")
-	sb.WriteString("            // Populate Context from incoming RequestPacket\n")
-	sb.WriteString("            ctx.set_packet_type(__req.c_packet_type);\n")
-	sb.WriteString("            if __req.i_timeout > 0 && !ctx.is_expired() {\n")
+	sb.WriteString("            // Populate Context from incoming RequestPacket (lock-free fast paths)\n")
+	sb.WriteString("            if __req.c_packet_type != consts::TARS_NORMAL {\n")
+	sb.WriteString("                ctx.set_packet_type_mut(__req.c_packet_type);\n")
+	sb.WriteString("            }\n")
+	sb.WriteString("            let mut __expired = false;\n")
+	sb.WriteString("            if __req.i_timeout > 0 {\n")
 	sb.WriteString("                let __now_ms = std::time::SystemTime::now()\n")
 	sb.WriteString("                    .duration_since(std::time::UNIX_EPOCH)\n")
 	sb.WriteString("                    .map(|d| d.as_millis() as i64)\n")
 	sb.WriteString("                    .unwrap_or(0);\n")
-	sb.WriteString("                let __recv_ts = ctx.recv_pkg_ts();\n")
+	sb.WriteString("                let __recv_ts = ctx.recv_pkg_ts_mut();\n")
 	sb.WriteString("                let __elapsed_ms = if __recv_ts > 0 { (__now_ms - __recv_ts).max(0) } else { 0 };\n")
 	sb.WriteString("                let __remaining_ms = (__req.i_timeout as i64) - __elapsed_ms;\n")
-	sb.WriteString("                let __req_dur = if __remaining_ms <= 0 {\n")
-	sb.WriteString("                    std::time::Duration::ZERO\n")
+	sb.WriteString("                if __remaining_ms <= 0 {\n")
+	sb.WriteString("                    ctx.set_timeout_at(std::time::Instant::now(), std::time::Duration::ZERO);\n")
+	sb.WriteString("                    __expired = true;\n")
 	sb.WriteString("                } else {\n")
-	sb.WriteString("                    std::time::Duration::from_millis(__remaining_ms as u64)\n")
-	sb.WriteString("                };\n")
-	sb.WriteString("                match ctx.remaining() {\n")
-	sb.WriteString("                    Some(__existing) if __existing <= __req_dur => {}\n")
-	sb.WriteString("                    _ => ctx.set_timeout(__req_dur),\n")
+	sb.WriteString("                    let __req_dur = std::time::Duration::from_millis(__remaining_ms as u64);\n")
+	sb.WriteString("                    match ctx.remaining() {\n")
+	sb.WriteString("                        Some(__existing) if __existing <= __req_dur => {}\n")
+	sb.WriteString("                        _ => ctx.set_timeout_at(std::time::Instant::now(), __req_dur),\n")
+	sb.WriteString("                    }\n")
+	sb.WriteString("                }\n")
+	sb.WriteString("            } else if ctx.is_expired() {\n")
+	sb.WriteString("                __expired = true;\n")
+	sb.WriteString("            }\n")
+	sb.WriteString("            if __req.i_message_type != 0 {\n")
+	sb.WriteString("                if __req.has_message_type(consts::TARS_MESSAGE_TYPE_DYED) {\n")
+	sb.WriteString("                    if let Some(__dye) = __req.status.get(consts::STATUS_DYED_KEY) {\n")
+	sb.WriteString("                        ctx.set_dyeing_key(__dye.clone());\n")
+	sb.WriteString("                    }\n")
+	sb.WriteString("                }\n")
+	sb.WriteString("                if __req.has_message_type(consts::TARS_MESSAGE_TYPE_TRACE) {\n")
+	sb.WriteString("                    if let Some(__trace) = __req.status.get(consts::STATUS_TRACE_KEY) {\n")
+	sb.WriteString("                        ctx.set_trace_key(__trace.clone());\n")
+	sb.WriteString("                    }\n")
 	sb.WriteString("                }\n")
 	sb.WriteString("            }\n")
-	sb.WriteString("            if __req.has_message_type(consts::TARS_MESSAGE_TYPE_DYED) {\n")
-	sb.WriteString("                if let Some(__dye) = __req.status.get(consts::STATUS_DYED_KEY) {\n")
-	sb.WriteString("                    ctx.set_dyeing_key(__dye.clone());\n")
-	sb.WriteString("                }\n")
+	sb.WriteString("            if !__req.status.is_empty() {\n")
+	sb.WriteString("                ctx.set_req_status_mut(__req.status.clone());\n")
 	sb.WriteString("            }\n")
-	sb.WriteString("            if __req.has_message_type(consts::TARS_MESSAGE_TYPE_TRACE) {\n")
-	sb.WriteString("                if let Some(__trace) = __req.status.get(consts::STATUS_TRACE_KEY) {\n")
-	sb.WriteString("                    ctx.set_trace_key(__trace.clone());\n")
-	sb.WriteString("                }\n")
+	sb.WriteString("            if !__req.context.is_empty() {\n")
+	sb.WriteString("                ctx.set_req_context_mut(__req.context.clone());\n")
 	sb.WriteString("            }\n")
-	sb.WriteString("            ctx.set_req_status(__req.status.clone());\n")
-	sb.WriteString("            ctx.set_req_context(__req.context.clone());\n")
 	sb.WriteString("            let __oneway = __req.is_oneway();\n")
 	sb.WriteString("            // Check queue timeout before dispatching\n")
-	sb.WriteString("            if ctx.is_expired() {\n")
+	sb.WriteString("            if __expired {\n")
 	sb.WriteString("                if __oneway {\n")
 	sb.WriteString("                    return PacketBuf::empty();\n")
 	sb.WriteString("                }\n")
-	sb.WriteString("                return ResponsePacket::error(__req.i_request_id, consts::TARS_SERVER_QUEUE_TIMEOUT, \"server invoke timeout\")\n")
-	sb.WriteString("                    .with_meta(__req.i_version, __req.c_packet_type, 0, ctx.res_status(), ctx.res_context())\n")
-	sb.WriteString("                    .encode_auto_packet().unwrap_or_default();\n")
+	sb.WriteString("                let mut __rsp = ResponsePacket::error(__req.i_request_id, consts::TARS_SERVER_QUEUE_TIMEOUT, \"server invoke timeout\");\n")
+	sb.WriteString("                __rsp.i_version = __req.i_version;\n")
+	sb.WriteString("                __rsp.c_packet_type = __req.c_packet_type;\n")
+	sb.WriteString("                ctx.merge_response_meta_mut(&mut __rsp.status, &mut __rsp.context);\n")
+	sb.WriteString("                return __rsp.encode_auto_packet().unwrap_or_default();\n")
 	sb.WriteString("            }\n")
 	sb.WriteString("            // Intercept tars_ping directly at protocol layer\n")
 	sb.WriteString("            if __req.s_func_name == \"tars_ping\" {\n")
 	sb.WriteString("                if __oneway {\n")
 	sb.WriteString("                    return PacketBuf::empty();\n")
 	sb.WriteString("                }\n")
-	sb.WriteString("                return ResponsePacket::success(__req.i_request_id, Vec::new())\n")
+	sb.WriteString("                return ResponsePacket::success(__req.i_request_id, Bytes::new())\n")
 	sb.WriteString("                    .with_meta(__req.i_version, __req.c_packet_type, 0, HashMap::new(), HashMap::new())\n")
 	sb.WriteString("                    .encode_auto_packet().unwrap_or_default();\n")
 	sb.WriteString("            }\n")
@@ -973,10 +1026,44 @@ func (g *Generator) generateServantImpl(sb *strings.Builder, iface *ast.Interfac
 	sb.WriteString("            }\n")
 	sb.WriteString("            match __res {\n")
 	sb.WriteString("                Ok(__resp) => __resp.encode_auto_packet().unwrap_or_default(),\n")
-	sb.WriteString("                Err(__e) => ResponsePacket::error(__req.i_request_id, __e.error_code(), &__e.to_string())\n")
-	sb.WriteString("                    .with_meta(__req.i_version, __req.c_packet_type, 0, ctx.res_status(), ctx.res_context())\n")
-	sb.WriteString("                    .encode_auto_packet().unwrap_or_default(),\n")
+	sb.WriteString("                Err(__e) => {\n")
+	sb.WriteString("                    let mut __rsp = ResponsePacket::error(__req.i_request_id, __e.error_code(), &__e.to_string());\n")
+	sb.WriteString("                    __rsp.i_version = __req.i_version;\n")
+	sb.WriteString("                    __rsp.c_packet_type = __req.c_packet_type;\n")
+	sb.WriteString("                    ctx.merge_response_meta_mut(&mut __rsp.status, &mut __rsp.context);\n")
+	sb.WriteString("                    __rsp.encode_auto_packet().unwrap_or_default()\n")
+	sb.WriteString("                }\n")
 	sb.WriteString("            }\n")
+	sb.WriteString("        }\n")
+	sb.WriteString("    }\n\n")
+
+	sb.WriteString("    #[async_trait]\n")
+	sb.WriteString(fmt.Sprintf("    impl<T: %s> ServerProtocolHandler for %s<T> {\n", ifaceName, servantName))
+	sb.WriteString("        fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {\n")
+	sb.WriteString("            parse_package(buff)\n")
+	sb.WriteString("        }\n\n")
+
+	sb.WriteString("        async fn invoke(&self, ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {\n")
+	sb.WriteString("            self.__invoke_packet_bytes(ctx, Bytes::copy_from_slice(pkg)).await.to_vec()\n")
+	sb.WriteString("        }\n\n")
+
+	sb.WriteString("        async fn invoke_packet(&self, ctx: &mut Context, pkg: &[u8]) -> PacketBuf {\n")
+	sb.WriteString("            self.__invoke_packet_bytes(ctx, Bytes::copy_from_slice(pkg)).await\n")
+	sb.WriteString("        }\n\n")
+
+	sb.WriteString("        async fn invoke_packet_bytes(&self, ctx: &mut Context, pkg: Bytes) -> PacketBuf {\n")
+	sb.WriteString("            self.__invoke_packet_bytes(ctx, pkg).await\n")
+	sb.WriteString("        }\n\n")
+
+	sb.WriteString("        fn invoke_packet_owned(\n")
+	sb.WriteString("            self: Arc<Self>,\n")
+	sb.WriteString("            mut ctx: Context,\n")
+	sb.WriteString("            pkg: Bytes,\n")
+	sb.WriteString("        ) -> Pin<Box<dyn Future<Output = (Context, PacketBuf)> + Send>> {\n")
+	sb.WriteString("            Box::pin(async move {\n")
+	sb.WriteString("                let __resp = self.__invoke_packet_bytes(&mut ctx, pkg).await;\n")
+	sb.WriteString("                (ctx, __resp)\n")
+	sb.WriteString("            })\n")
 	sb.WriteString("        }\n\n")
 
 	sb.WriteString("        fn invoke_timeout(&self, pkg: &[u8]) -> Vec<u8> {\n")
@@ -1110,14 +1197,14 @@ func (g *Generator) emitDispatchArm(sb *strings.Builder, indent string, op *ast.
 
 	// TARS v1 response
 	sb.WriteString(body + "    consts::TARS_VERSION => {\n")
-	sb.WriteString(body + "        let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));\n")
+	sb.WriteString(body + "        let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(64));\n")
 	if hasReturn {
 		g.emitEncode(sb, body+"        ", "__out", false, "__ret", op.ReturnType, 0, 0)
 	}
 	for i, p := range outParams {
 		g.emitEncode(sb, body+"        ", "__out", false, outNames[i], p.Type, outTags[i], 0)
 	}
-	sb.WriteString(body + "        __out.into_vec()\n")
+	sb.WriteString(body + "        __out.into_bytes()\n")
 	sb.WriteString(body + "    }\n")
 
 	// TUP v3 response (matching TarsGo gen_go.go:1544-1582)
@@ -1135,9 +1222,9 @@ func (g *Generator) emitDispatchArm(sb *strings.Builder, indent string, op *ast.
 		g.emitEncode(sb, body+"        ", "__pbuf", false, outNames[i], p.Type, 0, 0)
 		sb.WriteString(fmt.Sprintf("%s        __rsp_tup.put_buffer(%q, __pbuf.into_vec());\n", body, p.Name))
 	}
-	sb.WriteString(body + "        let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));\n")
+	sb.WriteString(body + "        let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(64));\n")
 	sb.WriteString(body + "        __rsp_tup.encode(&mut __out)?;\n")
-	sb.WriteString(body + "        __out.into_vec()\n")
+	sb.WriteString(body + "        __out.into_bytes()\n")
 	sb.WriteString(body + "    }\n")
 
 	// JSON v5 response (matching TarsGo gen_go.go:1583-1606)
@@ -1161,7 +1248,7 @@ func (g *Generator) emitDispatchArm(sb *strings.Builder, indent string, op *ast.
 		fieldIdx++
 	}
 	sb.WriteString(body + "        __s.push('}');\n")
-	sb.WriteString(body + "        __s.into_bytes()\n")
+	sb.WriteString(body + "        Bytes::from(__s.into_bytes())\n")
 	sb.WriteString(body + "    }\n")
 
 	sb.WriteString(body + "    __ver => return Err(TarsError::Codec(format!(\"unsupported protocol version: {}\", __ver))),\n")

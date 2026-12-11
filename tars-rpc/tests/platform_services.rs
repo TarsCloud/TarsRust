@@ -204,7 +204,7 @@ async fn test_tars_protocol_ping_timeout_tup_filters_panic_oneway_and_close_msg(
     let mut echo_req = RequestPacket::new();
     echo_req.i_request_id = 103;
     echo_req.s_func_name = "echo".into();
-    echo_req.s_buffer = b"hello".to_vec();
+    echo_req.s_buffer = b"hello".to_vec().into();
     echo_req.context.insert("req_k".into(), "req_v".into());
     echo_req
         .status
@@ -219,7 +219,7 @@ async fn test_tars_protocol_ping_timeout_tup_filters_panic_oneway_and_close_msg(
     let raw_rsp = proto.invoke(&mut ctx, &echo_req.encode().unwrap()).await;
     let rsp = ResponsePacket::decode_framed(&raw_rsp).unwrap();
     assert_eq!(rsp.i_ret, 0);
-    assert_eq!(rsp.s_buffer, b"hello");
+    assert_eq!(&rsp.s_buffer[..], b"hello");
     assert_eq!(rsp.status.get("res_st").map(String::as_str), Some("ok"));
     assert_eq!(
         rsp.status.get("seen_dye").map(String::as_str),
@@ -260,13 +260,13 @@ async fn test_tars_protocol_ping_timeout_tup_filters_panic_oneway_and_close_msg(
     tup_req.i_version = consts::TUP_VERSION;
     tup_req.i_request_id = 105;
     tup_req.s_func_name = "echo".into();
-    tup_req.s_buffer = vec![9, 8, 7];
+    tup_req.s_buffer = vec![9, 8, 7].into();
     let mut ctx = Context::new();
     let raw_tup = proto.invoke(&mut ctx, &tup_req.encode().unwrap()).await;
     let tup_decoded = RequestPacket::decode_framed(&raw_tup).unwrap();
     assert_eq!(tup_decoded.i_version, consts::TUP_VERSION);
     assert_eq!(tup_decoded.i_request_id, 105);
-    assert_eq!(tup_decoded.s_buffer, vec![9, 8, 7]);
+    assert_eq!(&tup_decoded.s_buffer[..], &[9, 8, 7]);
     assert_eq!(
         tup_decoded.status.get("res_st").map(String::as_str),
         Some("ok")
@@ -458,7 +458,7 @@ async fn test_admin_commands_and_wire_dispatch() {
     let mut notify_req = RequestPacket::new();
     notify_req.i_request_id = 7;
     notify_req.s_func_name = ADMIN_NOTIFY.into();
-    notify_req.s_buffer = encode_notify_req("tars.viewversion").unwrap();
+    notify_req.s_buffer = encode_notify_req("tars.viewversion").unwrap().into();
     let mut ctx = Context::new();
     let raw = proto.invoke(&mut ctx, &notify_req.encode().unwrap()).await;
     let rsp = ResponsePacket::decode_framed(&raw).unwrap();

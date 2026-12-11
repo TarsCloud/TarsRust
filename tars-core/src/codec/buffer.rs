@@ -1,9 +1,15 @@
 //! Buffer for writing Tars encoded data
 
 use bytes::{BufMut, Bytes, BytesMut};
+use std::cell::RefCell;
+use std::fmt;
 use std::io::IoSlice;
 use crate::Result;
 use super::types::TarsType;
+
+/// Maximum wire packet length stored inline on the stack inside [`PacketBuf::Inline`]
+/// with zero heap allocation (inspired by gRPC `grpc_slice` inlining).
+pub const INLINE_PACKET_MAX: usize = 128;
 
 /// Payload size threshold (in bytes) above which `RequestPacket` / `ResponsePacket`
 /// switch from single contiguous buffer encoding to 3-segment zero-copy scatter-gather
@@ -11,12 +17,22 @@ use super::types::TarsType;
 /// `grpc_slice_buffer` / `absl::Cord` and Netty's `CompositeByteBuf`.
 pub const ZERO_COPY_BODY_THRESHOLD: usize = 4096;
 
-/// Zero-copy packet buffer supporting both single contiguous small frames and
-/// multi-segment scatter-gather large frames (`head + body + tail`) without
-/// copying large payload buffers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+thread_local! {
+    static TLS_ENCODE_BUF: RefCell<BytesMut> = RefCell::new(BytesMut::with_capacity(1024));
+}
+
+/// Zero-copy packet buffer supporting inline stack-allocated small frames (≤ 128 B),
+/// single contiguous frames, and 3-segment scatter-gather large frames (`head + body + tail`)
+/// without copying large payload buffers.
+#[derive(Clone)]
 pub enum PacketBuf {
-    /// Small / contiguous packet stored in a single `Bytes` buffer.
+    /// Small packet stored inline without any heap allocation.
+    Inline {
+        buf: [u8; INLINE_PACKET_MAX],
+        pos: u8,
+        len: u8,
+    },
+    /// Medium / contiguous packet stored in a single `Bytes` buffer.
     Single(Bytes),
     /// Large packet composed logically of 3 segments (`head`, `body`, `tail`)
     /// written in a single `writev` / `write_vectored` syscall without copying `body`.
@@ -30,6 +46,66 @@ pub enum PacketBuf {
     },
 }
 
+impl fmt::Debug for PacketBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Inline { buf, pos, len } => f
+                .debug_tuple("PacketBuf::Inline")
+                .field(&&buf[*pos as usize..*len as usize])
+                .finish(),
+            Self::Single(b) => f.debug_tuple("PacketBuf::Single").field(b).finish(),
+            Self::Composite { head, body, tail } => f
+                .debug_struct("PacketBuf::Composite")
+                .field("head_len", &head.len())
+                .field("body_len", &body.len())
+                .field("tail_len", &tail.len())
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for PacketBuf {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        match (self, other) {
+            (
+                Self::Inline {
+                    buf: a,
+                    pos: ap,
+                    len: al,
+                },
+                Self::Inline {
+                    buf: b,
+                    pos: bp,
+                    len: bl,
+                },
+            ) => a[*ap as usize..*al as usize] == b[*bp as usize..*bl as usize],
+            (Self::Single(a), Self::Single(b)) => a == b,
+            (
+                Self::Inline {
+                    buf: a,
+                    pos: ap,
+                    len: al,
+                },
+                Self::Single(b),
+            ) => a[*ap as usize..*al as usize] == b[..],
+            (
+                Self::Single(a),
+                Self::Inline {
+                    buf: b,
+                    pos: bp,
+                    len: bl,
+                },
+            ) => a[..] == b[*bp as usize..*bl as usize],
+            _ => self.to_bytes() == other.to_bytes(),
+        }
+    }
+}
+
+impl Eq for PacketBuf {}
+
 impl Default for PacketBuf {
     fn default() -> Self {
         Self::Single(Bytes::new())
@@ -41,6 +117,25 @@ impl PacketBuf {
     #[inline]
     pub fn empty() -> Self {
         Self::Single(Bytes::new())
+    }
+
+    /// Create an inline `PacketBuf` with zero heap allocation if `data.len() <= INLINE_PACKET_MAX`,
+    /// otherwise copy into a `Single(Bytes)` buffer.
+    #[inline]
+    pub fn from_slice(data: &[u8]) -> Self {
+        if data.is_empty() {
+            Self::Single(Bytes::new())
+        } else if data.len() <= INLINE_PACKET_MAX {
+            let mut buf = [0u8; INLINE_PACKET_MAX];
+            buf[..data.len()].copy_from_slice(data);
+            Self::Inline {
+                buf,
+                pos: 0,
+                len: data.len() as u8,
+            }
+        } else {
+            Self::Single(Bytes::copy_from_slice(data))
+        }
     }
 
     /// Create a single-segment `PacketBuf` from `Bytes`.
@@ -63,6 +158,7 @@ impl PacketBuf {
     #[inline]
     pub fn len(&self) -> usize {
         match self {
+            Self::Inline { pos, len, .. } => (*len as usize).saturating_sub(*pos as usize),
             Self::Single(b) => b.len(),
             Self::Composite { head, body, tail } => head.len() + body.len() + tail.len(),
         }
@@ -78,6 +174,7 @@ impl PacketBuf {
     #[inline]
     pub fn segment_count(&self) -> usize {
         match self {
+            Self::Inline { pos, len, .. } => usize::from(*pos < *len),
             Self::Single(b) => usize::from(!b.is_empty()),
             Self::Composite { head, body, tail } => {
                 usize::from(!head.is_empty())
@@ -91,6 +188,12 @@ impl PacketBuf {
     #[inline]
     pub fn push_io_slices<'a>(&'a self, out: &mut Vec<IoSlice<'a>>) {
         match self {
+            Self::Inline { buf, pos, len } => {
+                let slice = &buf[*pos as usize..*len as usize];
+                if !slice.is_empty() {
+                    out.push(IoSlice::new(slice));
+                }
+            }
             Self::Single(b) => {
                 if !b.is_empty() {
                     out.push(IoSlice::new(b));
@@ -117,6 +220,11 @@ impl PacketBuf {
             return;
         }
         match self {
+            Self::Inline { pos, len, .. } => {
+                let rem = (*len as usize).saturating_sub(*pos as usize);
+                let take = n.min(rem);
+                *pos += take as u8;
+            }
             Self::Single(b) => {
                 let take = n.min(b.len());
                 let _ = b.split_to(take);
@@ -143,6 +251,9 @@ impl PacketBuf {
     /// Flatten into a contiguous `Bytes` (zero-copy for `Single`).
     pub fn to_bytes(&self) -> Bytes {
         match self {
+            Self::Inline { buf, pos, len } => {
+                Bytes::copy_from_slice(&buf[*pos as usize..*len as usize])
+            }
             Self::Single(b) => b.clone(),
             Self::Composite { head, body, tail } => {
                 let mut out = BytesMut::with_capacity(head.len() + body.len() + tail.len());
@@ -157,6 +268,7 @@ impl PacketBuf {
     /// Flatten into a contiguous `Vec<u8>`.
     pub fn to_vec(&self) -> Vec<u8> {
         match self {
+            Self::Inline { buf, pos, len } => buf[*pos as usize..*len as usize].to_vec(),
             Self::Single(b) => b.to_vec(),
             Self::Composite { head, body, tail } => {
                 let mut out = Vec::with_capacity(head.len() + body.len() + tail.len());
@@ -248,12 +360,68 @@ impl Buffer {
         Vec::from(self.buf)
     }
 
+    /// Encode a length-prefixed packet using a reusable thread-local scratch buffer.
+    ///
+    /// - When the encoded wire frame is `<= INLINE_PACKET_MAX` (256 B), the result is copied
+    ///   into [`PacketBuf::Inline`] and the scratch buffer is immediately recycled (0 heap allocs).
+    /// - When larger, the scratch buffer is frozen zero-copy into [`PacketBuf::Single`].
+    pub fn encode_tls_packet<F>(estimated_cap: usize, write_fn: F) -> Result<PacketBuf>
+    where
+        F: FnOnce(&mut Buffer) -> Result<()>,
+    {
+        TLS_ENCODE_BUF.with(|cell| {
+            let mut scratch = cell
+                .try_borrow_mut()
+                .ok()
+                .map(|mut slot| std::mem::take(&mut *slot))
+                .unwrap_or_default();
+            scratch.clear();
+            let want = estimated_cap.saturating_add(4);
+            if scratch.capacity() < want {
+                scratch.reserve(want - scratch.len());
+            }
+            scratch.put_u32(0);
+
+            let mut buf = Buffer { buf: scratch };
+            let res = write_fn(&mut buf);
+            match res {
+                Ok(()) => {
+                    let total_len = buf.buf.len();
+                    buf.buf[..4].copy_from_slice(&(total_len as u32).to_be_bytes());
+                    if total_len <= INLINE_PACKET_MAX {
+                        let pkt = PacketBuf::from_slice(&buf.buf);
+                        if buf.buf.capacity() <= 4096 {
+                            if let Ok(mut slot) = cell.try_borrow_mut() {
+                                if slot.capacity() < buf.buf.capacity() {
+                                    *slot = buf.buf;
+                                }
+                            }
+                        }
+                        Ok(pkt)
+                    } else {
+                        Ok(PacketBuf::Single(buf.buf.freeze()))
+                    }
+                }
+                Err(e) => {
+                    if buf.buf.capacity() <= 4096 {
+                        if let Ok(mut slot) = cell.try_borrow_mut() {
+                            if slot.capacity() < buf.buf.capacity() {
+                                *slot = buf.buf;
+                            }
+                        }
+                    }
+                    Err(e)
+                }
+            }
+        })
+    }
+
     /// Backfill the 4-byte length header reserved by [`with_length_prefix`](Self::with_length_prefix)
     /// and return the finished packet bytes.
     pub fn finish_with_length(mut self) -> Vec<u8> {
         let total_len = self.buf.len() as u32;
         self.buf[..4].copy_from_slice(&total_len.to_be_bytes());
-        self.buf.to_vec()
+        Vec::from(self.buf)
     }
 
     /// Reserve additional capacity

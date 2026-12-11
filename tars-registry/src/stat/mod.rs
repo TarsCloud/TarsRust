@@ -197,7 +197,7 @@ pub fn build_report_mic_msg_request(
         stat_obj.to_string()
     };
     req.s_func_name = STAT_REPORT_MIC_MSG.to_string();
-    req.s_buffer = body;
+    req.s_buffer = body.into();
     req.i_timeout = 3000;
     if !context.is_empty() {
         req.context = context.clone();

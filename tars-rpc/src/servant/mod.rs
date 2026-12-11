@@ -880,7 +880,7 @@ impl ServantProxy {
         &self,
         ctx: Context,
         func_name: &str,
-        buffer: Vec<u8>,
+        buffer: impl Into<bytes::Bytes>,
         status: HashMap<String, String>,
         context: HashMap<String, String>,
     ) -> Result<ResponsePacket> {
@@ -892,7 +892,7 @@ impl ServantProxy {
         msg.req.i_request_id = gen_request_id();
         msg.req.s_servant_name = self.name.clone();
         msg.req.s_func_name = func_name.to_string();
-        msg.req.s_buffer = buffer;
+        msg.req.s_buffer = buffer.into();
         msg.req.i_timeout = timeout.as_millis().min(i32::MAX as u128) as i32;
         msg.req.status = status;
         msg.req.context = context;
@@ -912,7 +912,7 @@ impl ServantProxy {
         &self,
         ctx: Context,
         func_name: &str,
-        buffer: Vec<u8>,
+        buffer: impl Into<bytes::Bytes>,
         status: HashMap<String, String>,
         context: HashMap<String, String>,
     ) -> Result<()> {
@@ -924,7 +924,7 @@ impl ServantProxy {
         msg.req.i_request_id = gen_request_id();
         msg.req.s_servant_name = self.name.clone();
         msg.req.s_func_name = func_name.to_string();
-        msg.req.s_buffer = buffer;
+        msg.req.s_buffer = buffer.into();
         msg.req.i_timeout = timeout.as_millis().min(i32::MAX as u128) as i32;
         msg.req.status = status;
         msg.req.context = context;
@@ -941,7 +941,7 @@ impl ServantProxy {
         &self,
         ctx: Context,
         func_name: &str,
-        buffer: Vec<u8>,
+        buffer: impl Into<bytes::Bytes>,
         hash_code: u32,
         hash_type: HashType,
     ) -> Result<ResponsePacket> {
@@ -953,7 +953,7 @@ impl ServantProxy {
         msg.req.i_request_id = gen_request_id();
         msg.req.s_servant_name = self.name.clone();
         msg.req.s_func_name = func_name.to_string();
-        msg.req.s_buffer = buffer;
+        msg.req.s_buffer = buffer.into();
         msg.req.i_timeout = timeout.as_millis().min(i32::MAX as u128) as i32;
         msg.req.add_message_type(consts::TARS_MESSAGE_TYPE_HASH);
 

@@ -9,6 +9,10 @@ description = "Tars RPC Framework for Rust - A high-performance microservice com
 keywords = ["rpc", "microservice", "tars", "distributed"]
 categories = ["network-programming", "asynchronous"]
 
+[features]
+default = []
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 tars-core.workspace = true
 tars-protocol.workspace = true
@@ -16,6 +20,7 @@ tars-util.workspace = true
 tars-transport.workspace = true
 tars-registry.workspace = true
 tars-rpc.workspace = true
+mimalloc = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio.workspace = true

@@ -465,7 +465,7 @@ impl TarsRegistry {
         let mut req = RequestPacket::new();
         req.s_servant_name = self.servant_name.clone();
         req.s_func_name = func.to_string();
-        req.s_buffer = body;
+        req.s_buffer = body.into();
         req.i_timeout = self.timeout;
 
         if let Some(ref node_name) = *self.node_name.read() {
@@ -1440,7 +1440,7 @@ mod tests {
                 let mut rsp = ResponsePacket::new();
                 rsp.i_request_id = req.i_request_id;
                 rsp.i_ret = 0;
-                rsp.s_buffer = body.to_bytes();
+                rsp.s_buffer = body.into_bytes();
                 let encoded = rsp.encode().unwrap();
                 sock.write_all(&encoded).await.unwrap();
             }

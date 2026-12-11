@@ -62,6 +62,9 @@ async-trait = "0.1"
 # Config / serde
 serde = { version = "1.0", features = ["derive"] }
 
+# Optional slab global allocator (enabled via `tars/mimalloc` feature)
+mimalloc = { version = "0.1", default-features = false }
+
 [profile.release]
 opt-level = 3
 lto = true

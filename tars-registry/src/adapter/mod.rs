@@ -602,7 +602,7 @@ fn dispatch_response(
         }
         let callback = shared.push_callback.read().clone();
         if let Some(cb) = callback {
-            let buf = response.s_buffer;
+            let buf = response.s_buffer.to_vec();
             if tokio::runtime::Handle::try_current().is_ok() {
                 // Run push callback on a spawned task so slow handlers never stall the recv loop
                 tokio::spawn(async move {
@@ -647,20 +647,12 @@ struct AdapterProtocolHandler {
 }
 
 impl AdapterProtocolHandler {
-    fn recv_slice(&self, pkg: &[u8]) {
-        let resp = match self.protocol.read().response_unpack(pkg) {
-            Ok(r) => r,
-            Err(e) => {
-                debug!("Failed to decode response: {}", e);
-                return;
-            }
-        };
-
+    fn dispatch_decoded(&self, resp: ResponsePacket) {
         if let Some(shared) = self.shared.upgrade() {
             dispatch_response(&shared, resp, Some(self.client_id));
         } else if resp.i_request_id == 0 && resp.s_result_desc != consts::RECONNECT_MSG {
             if let Some(cb) = self.push_callback.read().clone() {
-                let buf = resp.s_buffer;
+                let buf = resp.s_buffer.to_vec();
                 if tokio::runtime::Handle::try_current().is_ok() {
                     tokio::spawn(async move { cb(buf) });
                 } else {
@@ -681,11 +673,25 @@ impl ClientProtocol for AdapterProtocolHandler {
     }
 
     fn recv(&self, pkg: Vec<u8>) {
-        self.recv_slice(&pkg);
+        let resp = match self.protocol.read().response_unpack(&pkg) {
+            Ok(r) => r,
+            Err(e) => {
+                debug!("Failed to decode response: {}", e);
+                return;
+            }
+        };
+        self.dispatch_decoded(resp);
     }
 
     fn recv_bytes(&self, pkg: bytes::Bytes) {
-        self.recv_slice(&pkg);
+        let resp = match self.protocol.read().response_unpack_bytes(pkg) {
+            Ok(r) => r,
+            Err(e) => {
+                debug!("Failed to decode response: {}", e);
+                return;
+            }
+        };
+        self.dispatch_decoded(resp);
     }
 
     fn on_disconnect(&self) {
@@ -861,7 +867,7 @@ mod tests {
 
         let mut push_resp = ResponsePacket::new();
         push_resp.i_request_id = 0;
-        push_resp.s_buffer = b"hello-push".to_vec();
+        push_resp.s_buffer = bytes::Bytes::from_static(b"hello-push");
         adapter.handle_response(push_resp);
 
         let received = tokio::time::timeout(Duration::from_secs(2), rx)

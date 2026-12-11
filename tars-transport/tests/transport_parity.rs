@@ -160,7 +160,7 @@ fn make_request_bytes(req_id: i32, payload: &[u8], oneway: bool) -> Vec<u8> {
     req.i_request_id = req_id;
     req.s_servant_name = "Test.EchoObj".to_string();
     req.s_func_name = "echo".to_string();
-    req.s_buffer = payload.to_vec();
+    req.s_buffer = payload.to_vec().into();
     req.c_packet_type = if oneway {
         consts::TARS_ONEWAY
     } else {
@@ -200,7 +200,7 @@ async fn test_udp_server_and_client_roundtrip_and_oneway() {
     let resps = client_proto.wait_for_count(1, Duration::from_secs(2)).await;
     assert_eq!(resps.len(), 1);
     assert_eq!(resps[0].i_request_id, 101);
-    assert_eq!(resps[0].s_buffer, b"hello-udp");
+    assert_eq!(&resps[0].s_buffer[..], b"hello-udp");
     assert_eq!(client.invoke_count(), 0);
     assert!(last_recv_ts.load(Ordering::SeqCst) > 1_500_000_000_000);
 
@@ -300,7 +300,7 @@ async fn test_tcp_client_invoke_num_prevents_idle_kill_during_long_rpc() {
     let resps = client_proto.wait_for_count(1, Duration::from_secs(2)).await;
     assert_eq!(resps.len(), 1);
     assert_eq!(resps[0].i_request_id, 7);
-    assert_eq!(resps[0].s_buffer, b"long-rpc");
+    assert_eq!(&resps[0].s_buffer[..], b"long-rpc");
     assert_eq!(client.invoke_count(), 0);
     assert_eq!(client_proto.disconnects.load(Ordering::SeqCst), 0);
 
@@ -316,7 +316,7 @@ async fn test_tcp_client_invoke_num_prevents_idle_kill_during_long_rpc() {
     let resps = client_proto.wait_for_count(2, Duration::from_secs(2)).await;
     assert_eq!(resps.len(), 2);
     assert_eq!(resps[1].i_request_id, 8);
-    assert_eq!(resps[1].s_buffer, b"after-idle");
+    assert_eq!(&resps[1].s_buffer[..], b"after-idle");
 
     client.close();
     server.shutdown().await;
@@ -469,7 +469,7 @@ async fn test_client_reconnect_probes_real_connectivity() {
     client.send(make_request_bytes(99, b"probed", false)).await.unwrap();
     let resps = proto.wait_for_count(1, Duration::from_secs(2)).await;
     assert_eq!(resps.len(), 1);
-    assert_eq!(resps[0].s_buffer, b"probed");
+    assert_eq!(&resps[0].s_buffer[..], b"probed");
 
     client.close();
     server.shutdown().await;
@@ -549,7 +549,7 @@ async fn test_server_shutdown_broadcasts_reconnect_and_drains_in_flight() {
         .any(|r| r.i_request_id == 0 && r.s_result_desc == consts::RECONNECT_MSG);
     let has_rpc_reply = resps
         .iter()
-        .any(|r| r.i_request_id == 55 && r.s_buffer == b"drain-me");
+        .any(|r| r.i_request_id == 55 && r.s_buffer.as_ref() == b"drain-me");
 
     assert!(has_reconnect, "server shutdown must broadcast _reconnect_ to active clients; got {:?}", resps);
     assert!(has_rpc_reply, "server shutdown must drain in-flight RPC response before closing; got {:?}", resps);
@@ -744,7 +744,7 @@ async fn test_tls_end_to_end_with_encrypted_key_and_tarsgo_configs() {
         .unwrap();
     let r1 = proto1.wait_for_count(1, Duration::from_secs(3)).await;
     assert_eq!(r1.len(), 1);
-    assert_eq!(r1[0].s_buffer, b"tls-mtls-verified");
+    assert_eq!(&r1[0].s_buffer[..], b"tls-mtls-verified");
 
     // Client 2: empty CA -> skips server cert verification (matching TarsGo NewClientTlsConfig("", ...)),
     // still presents client cert/key for mTLS
@@ -767,7 +767,7 @@ async fn test_tls_end_to_end_with_encrypted_key_and_tarsgo_configs() {
         .unwrap();
     let r2 = proto2.wait_for_count(1, Duration::from_secs(3)).await;
     assert_eq!(r2.len(), 1);
-    assert_eq!(r2[0].s_buffer, b"tls-skip-ca");
+    assert_eq!(&r2[0].s_buffer[..], b"tls-skip-ca");
 
     client1.close();
     client2.close();
@@ -845,9 +845,100 @@ async fn test_client_send_fail_queue_retries_on_reconnect() {
     let resps = proto.wait_for_count(1, Duration::from_secs(3)).await;
     assert_eq!(resps.len(), 1);
     assert_eq!(resps[0].i_request_id, 77);
-    assert_eq!(resps[0].s_buffer, b"retry-me");
+    assert_eq!(&resps[0].s_buffer[..], b"retry-me");
     assert_eq!(client.invoke_count(), 0);
 
     client.close();
     let _ = srv.await;
+}
+
+// ============================================================================
+// 11. Optimistic inline poll promotes Poll::Pending slow requests concurrently
+// ============================================================================
+
+#[tokio::test]
+async fn test_server_inline_poll_promotes_slow_requests_concurrently() {
+    struct MixedSpeedHandler;
+
+    #[async_trait::async_trait]
+    impl ServerProtocolHandler for MixedSpeedHandler {
+        fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
+            tars_core::codec::parse_package(buff)
+        }
+
+        async fn invoke(&self, _ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {
+            let req = RequestPacket::decode(pkg).unwrap();
+            if req.s_buffer.as_ref() == b"slow" {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            ResponsePacket::success(req.i_request_id, req.s_buffer)
+                .encode()
+                .unwrap()
+        }
+
+        fn invoke_timeout(&self, pkg: &[u8]) -> Vec<u8> {
+            let id = RequestPacket::decode(pkg)
+                .map(|r| r.i_request_id)
+                .unwrap_or(0);
+            ResponsePacket::timeout(id).encode().unwrap()
+        }
+
+        fn get_close_msg(&self) -> Vec<u8> {
+            vec![]
+        }
+
+        fn do_close(&self, _ctx: &Context) {}
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = TarsServer::new(Arc::new(MixedSpeedHandler), TarsServerConfig::tcp(&addr.to_string()));
+    let srv_handle = tokio::spawn({
+        let s = server.clone();
+        async move {
+            let _ = s.serve_listener(listener).await;
+        }
+    });
+
+    let proto = CollectingClientProtocol::new();
+    let client = TarsClient::new(&addr.to_string(), proto.clone(), TarsClientConfig::tcp());
+    client.reconnect().await.unwrap();
+
+    let start = Instant::now();
+    // Fire 5 slow (150ms) requests + 1 fast request pipelined on the SAME single TCP connection
+    for id in 1..=5 {
+        client
+            .send(make_request_bytes(id, b"slow", false))
+            .await
+            .unwrap();
+    }
+    client
+        .send(make_request_bytes(6, b"fast", false))
+        .await
+        .unwrap();
+
+    // The fast request must overtake the 5 slow requests and arrive well before 150ms
+    let first_batch = proto.wait_for_count(1, Duration::from_secs(2)).await;
+    assert_eq!(first_batch[0].i_request_id, 6);
+    assert_eq!(&first_batch[0].s_buffer[..], b"fast");
+    assert!(
+        start.elapsed() < Duration::from_millis(120),
+        "fast request was head-of-line blocked by slow requests: {:?}",
+        start.elapsed()
+    );
+
+    // All 6 responses (including 5 x 150ms slow requests) must complete concurrently in << 750ms
+    let all = proto.wait_for_count(6, Duration::from_secs(2)).await;
+    let total_elapsed = start.elapsed();
+    assert_eq!(all.len(), 6);
+    assert!(
+        total_elapsed < Duration::from_millis(450),
+        "5 concurrent 150ms requests serialized instead of running concurrently: {:?}",
+        total_elapsed
+    );
+
+    client.close();
+    server.shutdown_with_timeout(Duration::from_secs(1)).await;
+    let _ = srv_handle.await;
 }

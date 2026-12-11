@@ -4,9 +4,11 @@
 #![allow(dead_code, unused_imports, unused_mut, unused_variables, non_snake_case, non_camel_case_types, clippy::all)]
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use async_trait::async_trait;
-use tars_core::{consts, Context, Result, TarsError};
+use tars_core::{consts, Bytes, Context, Result, TarsError};
 use tars_core::codec::{Buffer, PackageStatus, PacketBuf, Reader, TarsDecode, TarsEncode, TarsStruct, TarsType, parse_package};
 use tars_protocol::protocol::{RequestPacket, ResponsePacket, UniAttribute};
 use tars_rpc::servant::ServantProxy;
@@ -285,28 +287,37 @@ pub mod test_app {
         }
 
         pub async fn hello(&self, ctx: Context, no: i32, name: String) -> Result<String> {
-            let mut __req_context = ctx.req_context();
-            let mut __req_status = ctx.req_status();
-            self.hello_with_context(ctx, no, name, &mut __req_context, &mut __req_status).await
+            let mut __buf = Buffer::with_capacity(64usize + name.len());
+            no.encode(&mut __buf, 1)?;
+            name.encode(&mut __buf, 2)?;
+            let __resp = self.proxy.invoke(ctx.clone(), "hello", __buf.into_bytes(), HashMap::new(), HashMap::new()).await?;
+            if !__resp.status.is_empty() {
+                ctx.set_res_status(__resp.status);
+            }
+            if !__resp.context.is_empty() {
+                ctx.set_res_context(__resp.context);
+            }
+            let mut __reader = Reader::new(&__resp.s_buffer);
+            let mut __ret: String = Default::default();
+            __reader.read_string_into(&mut __ret, 0, true)?;
+            Ok(__ret)
         }
 
         pub async fn hello_with_context(&self, ctx: Context, no: i32, name: String, req_context: &mut HashMap<String, String>, req_status: &mut HashMap<String, String>) -> Result<String> {
-            let mut __buf = Buffer::with_capacity(256);
+            let mut __buf = Buffer::with_capacity(64usize + name.len());
             no.encode(&mut __buf, 1)?;
             name.encode(&mut __buf, 2)?;
-            let mut __send_ctx = ctx.req_context();
-            for (__k, __v) in req_context.iter() {
-                __send_ctx.insert(__k.clone(), __v.clone());
+            let __send_ctx = if req_context.is_empty() { HashMap::new() } else { req_context.clone() };
+            let __send_status = if req_status.is_empty() { HashMap::new() } else { req_status.clone() };
+            let __resp = self.proxy.invoke(ctx.clone(), "hello", __buf.into_bytes(), __send_status, __send_ctx).await?;
+            if !__resp.status.is_empty() {
+                ctx.set_res_status(__resp.status.clone());
             }
-            let mut __send_status = ctx.req_status();
-            for (__k, __v) in req_status.iter() {
-                __send_status.insert(__k.clone(), __v.clone());
+            if !__resp.context.is_empty() {
+                ctx.set_res_context(__resp.context.clone());
             }
-            let __resp = self.proxy.invoke(ctx.clone(), "hello", __buf.into_vec(), __send_status, __send_ctx).await?;
-            ctx.set_res_status(__resp.status.clone());
-            ctx.set_res_context(__resp.context.clone());
-            *req_status = __resp.status.clone();
-            *req_context = __resp.context.clone();
+            *req_status = __resp.status;
+            *req_context = __resp.context;
             let mut __reader = Reader::new(&__resp.s_buffer);
             let mut __ret: String = Default::default();
             __reader.read_string_into(&mut __ret, 0, true)?;
@@ -320,14 +331,14 @@ pub mod test_app {
         }
 
         pub async fn hello_oneway_with_context(&self, ctx: Context, no: i32, name: String, req_context: HashMap<String, String>, req_status: HashMap<String, String>) -> Result<()> {
-            let mut __buf = Buffer::with_capacity(256);
+            let mut __buf = Buffer::with_capacity(64usize + name.len());
             no.encode(&mut __buf, 1)?;
             name.encode(&mut __buf, 2)?;
             let mut __send_ctx = ctx.req_context();
             __send_ctx.extend(req_context);
             let mut __send_status = ctx.req_status();
             __send_status.extend(req_status);
-            self.proxy.invoke_oneway(ctx, "hello", __buf.into_vec(), __send_status, __send_ctx).await
+            self.proxy.invoke_oneway(ctx, "hello", __buf.into_bytes(), __send_status, __send_ctx).await
         }
     }
 
@@ -404,9 +415,9 @@ pub mod test_app {
                     let __ret = inner.hello(ctx, no, name).await?;
                     match __req.i_version {
                         consts::TARS_VERSION => {
-                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));
+                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(64));
                             __ret.encode(&mut __out, 0)?;
-                            __out.into_vec()
+                            __out.into_bytes()
                         }
                         consts::TUP_VERSION => {
                             let mut __rsp_tup = UniAttribute::new();
@@ -415,98 +426,99 @@ pub mod test_app {
                             let __ret_bytes = __ret_buf.into_vec();
                             __rsp_tup.put_buffer("", __ret_bytes.clone());
                             __rsp_tup.put_buffer("tars_ret", __ret_bytes);
-                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(256));
+                            let mut __out = Buffer::with_capacity(__req.s_buffer.len().max(64));
                             __rsp_tup.encode(&mut __out)?;
-                            __out.into_vec()
+                            __out.into_bytes()
                         }
                         consts::JSON_VERSION => {
                             let mut __s = String::from("{");
                             __s.push_str("\"tars_ret\":");
                             __s.push_str(&(__tars_json::escape_str((__ret).as_str())));
                             __s.push('}');
-                            __s.into_bytes()
+                            Bytes::from(__s.into_bytes())
                         }
                         __ver => return Err(TarsError::Codec(format!("unsupported protocol version: {}", __ver))),
                     }
                 }
                 __other => return Err(TarsError::ServerError { code: consts::TARS_SERVER_NO_FUNC_ERR, message: format!("unknown method: {}", __other) }),
             };
-            Ok(ResponsePacket::success(__req.i_request_id, __out_bytes).with_meta(
-                __req.i_version,
-                __req.c_packet_type,
-                0,
-                ctx.res_status(),
-                ctx.res_context(),
-            ))
-        }
-    }
-
-    #[async_trait]
-    impl<T: Hello> ServerProtocolHandler for HelloServant<T> {
-        fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
-            parse_package(buff)
+            let mut __rsp = ResponsePacket::success(__req.i_request_id, __out_bytes);
+            __rsp.i_version = __req.i_version;
+            __rsp.c_packet_type = __req.c_packet_type;
+            ctx.merge_response_meta_mut(&mut __rsp.status, &mut __rsp.context);
+            Ok(__rsp)
         }
 
-        async fn invoke(&self, ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {
-            self.invoke_packet(ctx, pkg).await.to_vec()
-        }
-
-        async fn invoke_packet(&self, ctx: &mut Context, pkg: &[u8]) -> PacketBuf {
-            let __req = match RequestPacket::decode_framed(pkg) {
+        async fn __invoke_packet_bytes(&self, ctx: &mut Context, pkg: Bytes) -> PacketBuf {
+            let __req = match RequestPacket::decode_framed_bytes(pkg) {
                 Ok(r) => r,
                 Err(e) => {
                     return ResponsePacket::error(0, consts::TARS_SERVER_DECODE_ERR, &e.to_string())
                         .encode_into_packet().unwrap_or_default();
                 }
             };
-            // Populate Context from incoming RequestPacket
-            ctx.set_packet_type(__req.c_packet_type);
-            if __req.i_timeout > 0 && !ctx.is_expired() {
+            // Populate Context from incoming RequestPacket (lock-free fast paths)
+            if __req.c_packet_type != consts::TARS_NORMAL {
+                ctx.set_packet_type_mut(__req.c_packet_type);
+            }
+            let mut __expired = false;
+            if __req.i_timeout > 0 {
                 let __now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                let __recv_ts = ctx.recv_pkg_ts();
+                let __recv_ts = ctx.recv_pkg_ts_mut();
                 let __elapsed_ms = if __recv_ts > 0 { (__now_ms - __recv_ts).max(0) } else { 0 };
                 let __remaining_ms = (__req.i_timeout as i64) - __elapsed_ms;
-                let __req_dur = if __remaining_ms <= 0 {
-                    std::time::Duration::ZERO
+                if __remaining_ms <= 0 {
+                    ctx.set_timeout_at(std::time::Instant::now(), std::time::Duration::ZERO);
+                    __expired = true;
                 } else {
-                    std::time::Duration::from_millis(__remaining_ms as u64)
-                };
-                match ctx.remaining() {
-                    Some(__existing) if __existing <= __req_dur => {}
-                    _ => ctx.set_timeout(__req_dur),
+                    let __req_dur = std::time::Duration::from_millis(__remaining_ms as u64);
+                    match ctx.remaining() {
+                        Some(__existing) if __existing <= __req_dur => {}
+                        _ => ctx.set_timeout_at(std::time::Instant::now(), __req_dur),
+                    }
+                }
+            } else if ctx.is_expired() {
+                __expired = true;
+            }
+            if __req.i_message_type != 0 {
+                if __req.has_message_type(consts::TARS_MESSAGE_TYPE_DYED) {
+                    if let Some(__dye) = __req.status.get(consts::STATUS_DYED_KEY) {
+                        ctx.set_dyeing_key(__dye.clone());
+                    }
+                }
+                if __req.has_message_type(consts::TARS_MESSAGE_TYPE_TRACE) {
+                    if let Some(__trace) = __req.status.get(consts::STATUS_TRACE_KEY) {
+                        ctx.set_trace_key(__trace.clone());
+                    }
                 }
             }
-            if __req.has_message_type(consts::TARS_MESSAGE_TYPE_DYED) {
-                if let Some(__dye) = __req.status.get(consts::STATUS_DYED_KEY) {
-                    ctx.set_dyeing_key(__dye.clone());
-                }
+            if !__req.status.is_empty() {
+                ctx.set_req_status_mut(__req.status.clone());
             }
-            if __req.has_message_type(consts::TARS_MESSAGE_TYPE_TRACE) {
-                if let Some(__trace) = __req.status.get(consts::STATUS_TRACE_KEY) {
-                    ctx.set_trace_key(__trace.clone());
-                }
+            if !__req.context.is_empty() {
+                ctx.set_req_context_mut(__req.context.clone());
             }
-            ctx.set_req_status(__req.status.clone());
-            ctx.set_req_context(__req.context.clone());
             let __oneway = __req.is_oneway();
             // Check queue timeout before dispatching
-            if ctx.is_expired() {
+            if __expired {
                 if __oneway {
                     return PacketBuf::empty();
                 }
-                return ResponsePacket::error(__req.i_request_id, consts::TARS_SERVER_QUEUE_TIMEOUT, "server invoke timeout")
-                    .with_meta(__req.i_version, __req.c_packet_type, 0, ctx.res_status(), ctx.res_context())
-                    .encode_auto_packet().unwrap_or_default();
+                let mut __rsp = ResponsePacket::error(__req.i_request_id, consts::TARS_SERVER_QUEUE_TIMEOUT, "server invoke timeout");
+                __rsp.i_version = __req.i_version;
+                __rsp.c_packet_type = __req.c_packet_type;
+                ctx.merge_response_meta_mut(&mut __rsp.status, &mut __rsp.context);
+                return __rsp.encode_auto_packet().unwrap_or_default();
             }
             // Intercept tars_ping directly at protocol layer
             if __req.s_func_name == "tars_ping" {
                 if __oneway {
                     return PacketBuf::empty();
                 }
-                return ResponsePacket::success(__req.i_request_id, Vec::new())
+                return ResponsePacket::success(__req.i_request_id, Bytes::new())
                     .with_meta(__req.i_version, __req.c_packet_type, 0, HashMap::new(), HashMap::new())
                     .encode_auto_packet().unwrap_or_default();
             }
@@ -533,10 +545,44 @@ pub mod test_app {
             }
             match __res {
                 Ok(__resp) => __resp.encode_auto_packet().unwrap_or_default(),
-                Err(__e) => ResponsePacket::error(__req.i_request_id, __e.error_code(), &__e.to_string())
-                    .with_meta(__req.i_version, __req.c_packet_type, 0, ctx.res_status(), ctx.res_context())
-                    .encode_auto_packet().unwrap_or_default(),
+                Err(__e) => {
+                    let mut __rsp = ResponsePacket::error(__req.i_request_id, __e.error_code(), &__e.to_string());
+                    __rsp.i_version = __req.i_version;
+                    __rsp.c_packet_type = __req.c_packet_type;
+                    ctx.merge_response_meta_mut(&mut __rsp.status, &mut __rsp.context);
+                    __rsp.encode_auto_packet().unwrap_or_default()
+                }
             }
+        }
+    }
+
+    #[async_trait]
+    impl<T: Hello> ServerProtocolHandler for HelloServant<T> {
+        fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
+            parse_package(buff)
+        }
+
+        async fn invoke(&self, ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {
+            self.__invoke_packet_bytes(ctx, Bytes::copy_from_slice(pkg)).await.to_vec()
+        }
+
+        async fn invoke_packet(&self, ctx: &mut Context, pkg: &[u8]) -> PacketBuf {
+            self.__invoke_packet_bytes(ctx, Bytes::copy_from_slice(pkg)).await
+        }
+
+        async fn invoke_packet_bytes(&self, ctx: &mut Context, pkg: Bytes) -> PacketBuf {
+            self.__invoke_packet_bytes(ctx, pkg).await
+        }
+
+        fn invoke_packet_owned(
+            self: Arc<Self>,
+            mut ctx: Context,
+            pkg: Bytes,
+        ) -> Pin<Box<dyn Future<Output = (Context, PacketBuf)> + Send>> {
+            Box::pin(async move {
+                let __resp = self.__invoke_packet_bytes(&mut ctx, pkg).await;
+                (ctx, __resp)
+            })
         }
 
         fn invoke_timeout(&self, pkg: &[u8]) -> Vec<u8> {

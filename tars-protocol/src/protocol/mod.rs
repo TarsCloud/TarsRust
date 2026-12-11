@@ -65,6 +65,11 @@ pub trait Protocol: Send + Sync {
 
     /// Decode response packet
     fn response_unpack(&self, pkg: &[u8]) -> Result<ResponsePacket>;
+
+    /// Zero-copy decode response packet from framed `Bytes`
+    fn response_unpack_bytes(&self, pkg: bytes::Bytes) -> Result<ResponsePacket> {
+        self.response_unpack(&pkg)
+    }
 }
 
 /// Default Tars protocol implementation
@@ -96,6 +101,10 @@ impl Protocol for TarsProtocol {
 
     fn response_unpack(&self, pkg: &[u8]) -> Result<ResponsePacket> {
         ResponsePacket::decode_framed(pkg)
+    }
+
+    fn response_unpack_bytes(&self, pkg: bytes::Bytes) -> Result<ResponsePacket> {
+        ResponsePacket::decode_framed_bytes(pkg)
     }
 }
 
@@ -129,7 +138,7 @@ mod tests {
         req.i_request_id = 12345;
         req.s_servant_name = "Test.HelloServer.HelloObj".to_string();
         req.s_func_name = "sayHello".to_string();
-        req.s_buffer = vec![1, 2, 3, 4];
+        req.s_buffer = bytes::Bytes::from_static(&[1, 2, 3, 4]);
         req.i_timeout = 3000;
         req.context.insert("key".to_string(), "value".to_string());
 
@@ -154,7 +163,7 @@ mod tests {
         rsp.i_version = tars_core::consts::TARS_VERSION;
         rsp.i_request_id = 12345;
         rsp.i_ret = 0;
-        rsp.s_buffer = vec![5, 6, 7, 8];
+        rsp.s_buffer = bytes::Bytes::from_static(&[5, 6, 7, 8]);
         rsp.s_result_desc = "success".to_string();
 
         let encoded = rsp.encode().unwrap();

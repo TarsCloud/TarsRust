@@ -5,6 +5,10 @@ edition.workspace = true
 publish = false
 build = "build.rs"
 
+[features]
+default = []
+mimalloc = ["dep:mimalloc"]
+
 [dependencies]
 tars-core.workspace = true
 tars-protocol.workspace = true
@@ -14,6 +18,7 @@ async-trait.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+mimalloc = { workspace = true, optional = true }
 
 [[bin]]
 name = "interop-rust-server"

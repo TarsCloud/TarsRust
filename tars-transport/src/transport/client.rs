@@ -4,7 +4,8 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -102,8 +103,10 @@ pub struct TarsClient {
     connected: AtomicBool,
     /// Number of queued/in-flight invokes (incremented on send, decremented on response/cleanup)
     invoke_num: AtomicI32,
-    /// Last activity time
-    last_activity: Mutex<Instant>,
+    /// Monotonic epoch base for lock-free millisecond timestamps
+    epoch: Instant,
+    /// Last activity timestamp in milliseconds since `epoch`
+    last_activity_ms: AtomicU64,
     /// Pre-connected socket established by `reconnect()` for handoff to `connection_loop`
     preconnected: Mutex<Option<Preconnected>>,
     /// Immediate shutdown notifier
@@ -134,7 +137,8 @@ impl TarsClient {
             draining: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             invoke_num: AtomicI32::new(0),
-            last_activity: Mutex::new(Instant::now()),
+            epoch: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
             preconnected: Mutex::new(None),
             close_notify: Arc::new(Notify::new()),
             wake_notify: Arc::new(Notify::new()),
@@ -149,6 +153,21 @@ impl TarsClient {
         });
 
         client
+    }
+
+    #[inline]
+    fn touch_activity(&self) {
+        let ms = self.epoch.elapsed().as_millis() as u64;
+        if self.last_activity_ms.load(Ordering::Relaxed) != ms {
+            self.last_activity_ms.store(ms, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn idle_elapsed(&self) -> Duration {
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        let now = self.epoch.elapsed().as_millis() as u64;
+        Duration::from_millis(now.saturating_sub(last))
     }
 
     /// Send a request to the remote endpoint (expects a response; `invoke_num` is decremented
@@ -178,7 +197,7 @@ impl TarsClient {
         }
 
         self.invoke_num.fetch_add(1, Ordering::AcqRel);
-        *self.last_activity.lock() = Instant::now();
+        self.touch_activity();
 
         let msg = SendMessage {
             data,
@@ -186,14 +205,18 @@ impl TarsClient {
             oneway,
         };
 
-        let enqueue_res = match optional_timeout(self.config.write_timeout, self.send_tx.send(msg))
-            .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) => Err(TarsError::ConnectionClosed),
-            Err(_) => Err(TarsError::Timeout(
-                self.config.write_timeout.as_millis() as u64,
-            )),
+        let enqueue_res = match self.send_tx.try_send(msg) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(TarsError::ConnectionClosed),
+            Err(mpsc::error::TrySendError::Full(msg)) => {
+                match optional_timeout(self.config.write_timeout, self.send_tx.send(msg)).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(_)) => Err(TarsError::ConnectionClosed),
+                    Err(_) => Err(TarsError::Timeout(
+                        self.config.write_timeout.as_millis() as u64,
+                    )),
+                }
+            }
         };
 
         if let Err(e) = enqueue_res {
@@ -444,6 +467,7 @@ impl TarsClient {
                     backoff_ms = INITIAL_RECONNECT_BACKOFF_MS;
                     drop(client);
 
+                    #[allow(clippy::large_enum_variant)]
                     enum IdleWake {
                         Close,
                         Msg(Option<SendMessage>),
@@ -542,7 +566,7 @@ impl TarsClient {
                 }
             };
             self.connected.store(true, Ordering::Release);
-            *self.last_activity.lock() = Instant::now();
+            self.touch_activity();
             let (lost, res) = self
                 .handle_udp_connection(socket, send_rx, pending_msg)
                 .await;
@@ -577,7 +601,7 @@ impl TarsClient {
                 }
             };
             self.connected.store(true, Ordering::Release);
-            *self.last_activity.lock() = Instant::now();
+            self.touch_activity();
             let (read_half, write_half) = tokio::io::split(tls_stream);
             let (lost, res) = self
                 .handle_stream_connection(read_half, write_half, send_rx, pending_msg)
@@ -600,7 +624,7 @@ impl TarsClient {
         };
 
         self.connected.store(true, Ordering::Release);
-        *self.last_activity.lock() = Instant::now();
+        self.touch_activity();
         let (read_half, write_half) = tcp_stream.into_split();
         let (lost, res) = self
             .handle_stream_connection(read_half, write_half, send_rx, pending_msg)
@@ -635,9 +659,14 @@ impl TarsClient {
         conn_sent: &AtomicI32,
     ) -> Result<()> {
         let write_timeout = self.config.write_timeout;
-        *self.last_activity.lock() = Instant::now();
+        self.touch_activity();
 
-        let mut single = [msg.data.clone()];
+        let backup = if msg.retry < MAX_SEND_RETRY {
+            Some(msg.data.clone())
+        } else {
+            None
+        };
+        let mut single = [msg.data];
         match optional_timeout(write_timeout, write_packet_batch(write_half, &mut single)).await {
             Ok(Ok(())) => {
                 if msg.oneway {
@@ -649,47 +678,74 @@ impl TarsClient {
             }
             Ok(Err(e)) => {
                 error!("Write error to {}: {}", self.address, e);
-                self.requeue_failed_message(msg);
+                if let Some(data) = backup {
+                    self.requeue_failed_message(SendMessage {
+                        data,
+                        retry: msg.retry,
+                        oneway: msg.oneway,
+                    });
+                } else {
+                    self.dec_invoke_num();
+                }
                 Err(TarsError::Transport(e))
             }
             Err(_) => {
                 error!("Write timeout to {}", self.address);
-                self.requeue_failed_message(msg);
+                if let Some(data) = backup {
+                    self.requeue_failed_message(SendMessage {
+                        data,
+                        retry: msg.retry,
+                        oneway: msg.oneway,
+                    });
+                } else {
+                    self.dec_invoke_num();
+                }
                 Err(TarsError::Timeout(write_timeout.as_millis() as u64))
             }
         }
     }
 
     /// Write a batch of ready messages on a stream transport in one `write_vectored` (`writev`)
-    /// call. On write error/timeout, accounts for all messages cleanly and requeues the first
-    /// message into `send_fail_queue`.
+    /// call. Reuses caller-owned scratch vectors to avoid per-batch heap allocations and clones
+    /// only the first message when retry is eligible.
     async fn write_stream_batch<W: AsyncWrite + Unpin>(
         &self,
         write_half: &mut W,
-        mut msgs: Vec<SendMessage>,
+        msgs: &mut Vec<SendMessage>,
+        bufs: &mut Vec<PacketBuf>,
         conn_sent: &AtomicI32,
     ) -> Result<()> {
         if msgs.len() == 1 {
-            return self
-                .write_stream_message(write_half, msgs.pop().unwrap(), conn_sent)
-                .await;
+            let msg = msgs.pop().unwrap();
+            return self.write_stream_message(write_half, msg, conn_sent).await;
         }
 
         let write_timeout = self.config.write_timeout;
-        *self.last_activity.lock() = Instant::now();
+        self.touch_activity();
 
-        let mut bufs: Vec<PacketBuf> = msgs.iter().map(|m| m.data.clone()).collect();
-        match optional_timeout(write_timeout, write_packet_batch(write_half, &mut bufs)).await {
+        let first_meta = (msgs[0].retry, msgs[0].oneway);
+        let first_backup = if msgs[0].retry < MAX_SEND_RETRY {
+            Some(msgs[0].data.clone())
+        } else {
+            None
+        };
+
+        let mut normal_sent = 0i32;
+        let mut oneway_sent = 0i32;
+        bufs.clear();
+        for m in msgs.drain(..) {
+            if m.oneway {
+                oneway_sent += 1;
+            } else {
+                normal_sent += 1;
+            }
+            bufs.push(m.data);
+        }
+        let total = normal_sent + oneway_sent;
+
+        match optional_timeout(write_timeout, write_packet_batch(write_half, bufs)).await {
             Ok(Ok(())) => {
-                let mut normal_sent = 0i32;
-                let mut oneway_sent = 0i32;
-                for m in msgs {
-                    if m.oneway {
-                        oneway_sent += 1;
-                    } else {
-                        normal_sent += 1;
-                    }
-                }
+                bufs.clear();
                 if oneway_sent > 0 {
                     self.dec_invoke_num_by(oneway_sent);
                 }
@@ -699,26 +755,36 @@ impl TarsClient {
                 Ok(())
             }
             Ok(Err(e)) => {
+                bufs.clear();
                 error!("Batched write error to {}: {}", self.address, e);
-                let mut iter = msgs.into_iter();
-                if let Some(first) = iter.next() {
-                    self.requeue_failed_message(first);
-                }
-                let remaining = iter.count() as i32;
-                if remaining > 0 {
-                    self.dec_invoke_num_by(remaining);
+                if let Some(data) = first_backup {
+                    self.requeue_failed_message(SendMessage {
+                        data,
+                        retry: first_meta.0,
+                        oneway: first_meta.1,
+                    });
+                    if total > 1 {
+                        self.dec_invoke_num_by(total - 1);
+                    }
+                } else {
+                    self.dec_invoke_num_by(total);
                 }
                 Err(TarsError::Transport(e))
             }
             Err(_) => {
+                bufs.clear();
                 error!("Batched write timeout to {}", self.address);
-                let mut iter = msgs.into_iter();
-                if let Some(first) = iter.next() {
-                    self.requeue_failed_message(first);
-                }
-                let remaining = iter.count() as i32;
-                if remaining > 0 {
-                    self.dec_invoke_num_by(remaining);
+                if let Some(data) = first_backup {
+                    self.requeue_failed_message(SendMessage {
+                        data,
+                        retry: first_meta.0,
+                        oneway: first_meta.1,
+                    });
+                    if total > 1 {
+                        self.dec_invoke_num_by(total - 1);
+                    }
+                } else {
+                    self.dec_invoke_num_by(total);
                 }
                 Err(TarsError::Timeout(write_timeout.as_millis() as u64))
             }
@@ -730,10 +796,15 @@ impl TarsClient {
         if self.config.idle_timeout.is_zero() {
             return None;
         }
-        let elapsed = self.last_activity.lock().elapsed();
+        let elapsed = self.idle_elapsed();
         if elapsed >= self.config.idle_timeout {
             // Avoid busy-looping while an in-flight RPC keeps the connection alive
-            Some(self.config.idle_timeout.min(Duration::from_millis(100)).max(Duration::from_millis(10)))
+            Some(
+                self.config
+                    .idle_timeout
+                    .min(Duration::from_millis(100))
+                    .max(Duration::from_millis(10)),
+            )
         } else {
             Some(self.config.idle_timeout - elapsed)
         }
@@ -769,7 +840,7 @@ impl TarsClient {
                         return Err(TarsError::ConnectionClosed);
                     }
                     Ok(Ok(_n)) => {
-                        *client_for_read.last_activity.lock() = Instant::now();
+                        client_for_read.touch_activity();
                         loop {
                             let (pkg_len, status) =
                                 client_for_read.protocol.parse_package(&accumulated);
@@ -826,18 +897,17 @@ impl TarsClient {
             }
         }
 
-        // 3. Main write & lifecycle loop
+        // 3. Main write & lifecycle loop (reuses batch Vecs and idle Sleep across iterations)
+        let mut batch: Vec<SendMessage> = Vec::with_capacity(MAX_PACKET_BATCH);
+        let mut bufs: Vec<PacketBuf> = Vec::with_capacity(MAX_PACKET_BATCH);
+        let mut idle_sleep: Option<Pin<Box<tokio::time::Sleep>>> = self
+            .next_idle_wait()
+            .map(|d| Box::pin(tokio::time::sleep(d)));
+
         let result = loop {
             if self.closed.load(Ordering::Acquire) {
                 break Ok(DisconnectReason::Closed);
             }
-
-            let idle_fut = async {
-                match self.next_idle_wait() {
-                    Some(d) => tokio::time::sleep(d).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
 
             tokio::select! {
                 _ = self.close_notify.notified() => {
@@ -853,7 +923,7 @@ impl TarsClient {
                 maybe_msg = send_rx.recv() => {
                     match maybe_msg {
                         Some(first) => {
-                            let mut batch = Vec::with_capacity(MAX_PACKET_BATCH);
+                            batch.clear();
                             batch.push(first);
                             while batch.len() < MAX_PACKET_BATCH {
                                 match send_rx.try_recv() {
@@ -861,19 +931,27 @@ impl TarsClient {
                                     Err(_) => break,
                                 }
                             }
-                            if let Err(e) = self.write_stream_batch(&mut write_half, batch, &conn_sent).await {
+                            if let Err(e) = self.write_stream_batch(&mut write_half, &mut batch, &mut bufs, &conn_sent).await {
                                 break Err(e);
                             }
                         }
                         None => break Ok(DisconnectReason::Closed),
                     }
                 }
-                _ = idle_fut => {
+                _ = async {
+                    match idle_sleep.as_mut() {
+                        Some(s) => s.as_mut().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
                     if self.invoke_num.load(Ordering::Acquire) <= 0
-                        && self.last_activity.lock().elapsed() >= self.config.idle_timeout
+                        && self.idle_elapsed() >= self.config.idle_timeout
                     {
                         debug!("Connection to {} idle, closing until next request", self.address);
                         break Ok(DisconnectReason::Idle);
+                    }
+                    if let (Some(ref mut s), Some(d)) = (idle_sleep.as_mut(), self.next_idle_wait()) {
+                        s.as_mut().reset(tokio::time::Instant::now() + d);
                     }
                 }
             }
@@ -896,7 +974,7 @@ impl TarsClient {
         conn_sent: &AtomicI32,
     ) -> Result<()> {
         let write_timeout = self.config.write_timeout;
-        *self.last_activity.lock() = Instant::now();
+        self.touch_activity();
         let bytes = msg.data.to_bytes();
         match optional_timeout(write_timeout, sock.send(&bytes)).await {
             Ok(Ok(_)) => {
@@ -942,7 +1020,7 @@ impl TarsClient {
                         if n == 0 {
                             continue;
                         }
-                        *client_for_read.last_activity.lock() = Instant::now();
+                        client_for_read.touch_activity();
                         let datagram = &buf[..n];
                         let (pkg_len, status) = client_for_read.protocol.parse_package(datagram);
                         match status {
@@ -1028,7 +1106,7 @@ impl TarsClient {
                 }
                 _ = idle_fut => {
                     if self.invoke_num.load(Ordering::Acquire) <= 0
-                        && self.last_activity.lock().elapsed() >= self.config.idle_timeout
+                        && self.idle_elapsed() >= self.config.idle_timeout
                     {
                         debug!("UDP client to {} idle, closing until next request", self.address);
                         break Ok(DisconnectReason::Idle);

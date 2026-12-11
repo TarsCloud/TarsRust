@@ -323,7 +323,7 @@ async fn s5_and_a6_simple_client_invalid_len_and_cancel_safety() {
 
     // Subsequent call on the SAME client must cleanly reconnect and succeed!
     let rsp = client.invoke(&req).await.unwrap();
-    assert_eq!(rsp.s_buffer, vec![1, 2, 3]);
+    assert_eq!(&rsp.s_buffer[..], &[1, 2, 3]);
 
     let _ = server_task.await;
 }
@@ -482,7 +482,7 @@ async fn parity_tup_v3_and_oneway_through_filters() {
     req_pkt.i_request_id = 77;
     req_pkt.s_servant_name = "Test.HelloServer.HelloObj".to_string();
     req_pkt.s_func_name = "hello".to_string();
-    req_pkt.s_buffer = req_body.to_bytes();
+    req_pkt.s_buffer = req_body.into_bytes();
     req_pkt.i_timeout = 3000;
     let raw_req = req_pkt.encode().unwrap();
 

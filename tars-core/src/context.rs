@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
 
@@ -22,15 +22,33 @@ pub struct ClientHash {
     pub hash_code: u32,
 }
 
+#[inline]
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[inline]
+#[allow(clippy::box_collection)]
+fn map_mut(slot: &mut Option<Box<HashMap<String, String>>>) -> &mut HashMap<String, String> {
+    slot.get_or_insert_with(|| Box::new(HashMap::new()))
+}
+
 /// Shared mutable per-request state backing [`Context`].
+///
+/// Maps are lazily boxed (`Option<Box<HashMap<...>>>`) so empty requests avoid
+/// initializing four `HashMap` headers and shrink per-request allocation footprint.
 #[derive(Debug, Default)]
+#[allow(clippy::box_collection)]
 pub struct CurrentState {
     /// Server IP (for client-side context writeback)
     pub server_ip: Option<String>,
     /// Server port (for client-side context writeback)
     pub server_port: Option<u16>,
-    /// Client IP (for server-side context)
-    pub client_ip: Option<String>,
+    /// Client IP (for server-side context, shared per connection via `Arc<str>`)
+    pub client_ip: Option<Arc<str>>,
     /// Client port (for server-side context)
     pub client_port: Option<u16>,
     /// Peer socket address (TCP or UDP)
@@ -38,13 +56,13 @@ pub struct CurrentState {
     /// Opaque connection identifier for raw connection hooks
     pub raw_conn_id: Option<u64>,
     /// Incoming/outgoing request status map
-    pub req_status: HashMap<String, String>,
+    pub req_status: Option<Box<HashMap<String, String>>>,
     /// Response status map written by server / received by client
-    pub res_status: HashMap<String, String>,
+    pub res_status: Option<Box<HashMap<String, String>>>,
     /// Incoming/outgoing request context map (also accessed via `set`/`get`/`values`)
-    pub req_context: HashMap<String, String>,
+    pub req_context: Option<Box<HashMap<String, String>>>,
     /// Response context map written by server / received by client
-    pub res_context: HashMap<String, String>,
+    pub res_context: Option<Box<HashMap<String, String>>>,
     /// Dyeing key
     pub dyeing_key: Option<String>,
     /// Dyeing user (aligned with TarsGo `GetDyeingUser`/`SetDyeingUser`)
@@ -115,7 +133,7 @@ impl Context {
     /// Create a new context
     pub fn new() -> Self {
         let state = CurrentState {
-            recv_pkg_ts: chrono::Utc::now().timestamp_millis(),
+            recv_pkg_ts: now_unix_ms(),
             ..CurrentState::default()
         };
         Self {
@@ -124,6 +142,94 @@ impl Context {
             state: Arc::new(RwLock::new(state)),
             dyeing_key_cache: None,
             trace_key_cache: None,
+        }
+    }
+
+    /// Fast server-side constructor that populates connection metadata in one step
+    /// without extra `RwLock::write()` calls or redundant clock reads.
+    #[inline]
+    pub fn new_server(
+        client_ip: Arc<str>,
+        client_port: u16,
+        recv_pkg_ts: i64,
+        start_time: Instant,
+    ) -> Self {
+        let state = CurrentState {
+            client_ip: Some(client_ip),
+            client_port: Some(client_port),
+            recv_pkg_ts,
+            ..CurrentState::default()
+        };
+        Self {
+            start_time,
+            deadline: None,
+            state: Arc::new(RwLock::new(state)),
+            dyeing_key_cache: None,
+            trace_key_cache: None,
+        }
+    }
+
+    /// Recycle this `Context` in place for the next inline request on the same connection.
+    ///
+    /// When the previous handler did not retain a cloned `Context` (`Arc::get_mut` succeeds),
+    /// resets all per-request fields with zero heap allocations and zero atomic locks.
+    /// Otherwise transparently allocates a fresh server `Context`.
+    #[inline]
+    pub fn reset_for_server(
+        &mut self,
+        client_ip: &Arc<str>,
+        client_port: u16,
+        recv_pkg_ts: i64,
+        start_time: Instant,
+    ) {
+        if let Some(lock) = Arc::get_mut(&mut self.state) {
+            let st = lock.get_mut();
+            st.server_ip = None;
+            st.server_port = None;
+            if st.client_ip.is_none() {
+                st.client_ip = Some(Arc::clone(client_ip));
+            }
+            st.client_port = Some(client_port);
+            st.peer_addr = None;
+            st.raw_conn_id = None;
+            if let Some(ref mut m) = st.req_status {
+                m.clear();
+            }
+            if let Some(ref mut m) = st.res_status {
+                m.clear();
+            }
+            if let Some(ref mut m) = st.req_context {
+                m.clear();
+            }
+            if let Some(ref mut m) = st.res_context {
+                m.clear();
+            }
+            st.dyeing_key = None;
+            st.dyeing_user = None;
+            st.trace_key = None;
+            st.packet_type = 0;
+            st.recv_pkg_ts = recv_pkg_ts;
+            st.client_hash = ClientHash::default();
+            st.client_timeout = None;
+
+            self.start_time = start_time;
+            self.deadline = None;
+            self.dyeing_key_cache = None;
+            self.trace_key_cache = None;
+        } else {
+            *self = Self::new_server(Arc::clone(client_ip), client_port, recv_pkg_ts, start_time);
+        }
+    }
+
+    /// Execute `f` with mutable access to [`CurrentState`], bypassing `RwLock` locking
+    /// whenever this `Context` is uniquely owned.
+    #[inline]
+    fn with_state_mut<R>(&mut self, f: impl FnOnce(&mut CurrentState) -> R) -> R {
+        if let Some(lock) = Arc::get_mut(&mut self.state) {
+            f(lock.get_mut())
+        } else {
+            let mut guard = self.state.write();
+            f(&mut guard)
         }
     }
 
@@ -144,7 +250,14 @@ impl Context {
     /// Set timeout (updates deadline and explicit `client_timeout`)
     pub fn set_timeout(&mut self, timeout: Duration) {
         self.deadline = Some(Instant::now() + timeout);
-        self.state.write().client_timeout = Some(timeout);
+        self.with_state_mut(|s| s.client_timeout = Some(timeout));
+    }
+
+    /// Set timeout using a caller-provided `now` timestamp (avoids extra `Instant::now()`).
+    #[inline]
+    pub fn set_timeout_at(&mut self, now: Instant, timeout: Duration) {
+        self.deadline = Some(now + timeout);
+        self.with_state_mut(|s| s.client_timeout = Some(timeout));
     }
 
     /// Set explicit per-call client timeout override via shared state
@@ -170,8 +283,15 @@ impl Context {
     }
 
     /// Check if deadline has passed
+    #[inline]
     pub fn is_expired(&self) -> bool {
         self.deadline.map(|d| Instant::now() >= d).unwrap_or(false)
+    }
+
+    /// Check if deadline has passed against a caller-provided `now`.
+    #[inline]
+    pub fn is_expired_at(&self, now: Instant) -> bool {
+        self.deadline.map(|d| now >= d).unwrap_or(false)
     }
 
     /// Get elapsed time since context creation
@@ -181,94 +301,226 @@ impl Context {
 
     /// Set a request context value (operates on `req_context`)
     pub fn set(&self, key: impl Into<String>, value: impl Into<String>) {
-        self.state.write().req_context.insert(key.into(), value.into());
+        let mut guard = self.state.write();
+        map_mut(&mut guard.req_context).insert(key.into(), value.into());
     }
 
     /// Get a request context value (reads from `req_context`)
     pub fn get(&self, key: &str) -> Option<String> {
-        self.state.read().req_context.get(key).cloned()
+        self.state
+            .read()
+            .req_context
+            .as_deref()
+            .and_then(|m| m.get(key).cloned())
     }
 
     /// Remove a request context value (from `req_context`)
     pub fn remove(&self, key: &str) -> Option<String> {
-        self.state.write().req_context.remove(key)
+        self.state
+            .write()
+            .req_context
+            .as_deref_mut()
+            .and_then(|m| m.remove(key))
     }
 
     /// Get all request context values (cloned from `req_context`)
     pub fn values(&self) -> HashMap<String, String> {
-        self.state.read().req_context.clone()
+        self.state
+            .read()
+            .req_context
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
     }
 
     // ---- Request / Response Status & Context maps ----
 
     /// Replace request status map
     pub fn set_req_status(&self, status: HashMap<String, String>) {
-        self.state.write().req_status = status;
+        let mut guard = self.state.write();
+        if status.is_empty() {
+            if let Some(ref mut m) = guard.req_status {
+                m.clear();
+            }
+        } else {
+            guard.req_status = Some(Box::new(status));
+        }
+    }
+
+    /// Replace request status map via `&mut self` (lock-free when uniquely owned)
+    #[inline]
+    pub fn set_req_status_mut(&mut self, status: HashMap<String, String>) {
+        self.with_state_mut(|s| {
+            if status.is_empty() {
+                if let Some(ref mut m) = s.req_status {
+                    m.clear();
+                }
+            } else {
+                s.req_status = Some(Box::new(status));
+            }
+        });
     }
 
     /// Get a clone of the request status map
     pub fn req_status(&self) -> HashMap<String, String> {
-        self.state.read().req_status.clone()
+        self.state
+            .read()
+            .req_status
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Set a single entry in the request status map
     pub fn set_req_status_value(&self, key: impl Into<String>, value: impl Into<String>) {
-        self.state.write().req_status.insert(key.into(), value.into());
+        let mut guard = self.state.write();
+        map_mut(&mut guard.req_status).insert(key.into(), value.into());
     }
 
     /// Get a single entry from the request status map
     pub fn req_status_value(&self, key: &str) -> Option<String> {
-        self.state.read().req_status.get(key).cloned()
+        self.state
+            .read()
+            .req_status
+            .as_deref()
+            .and_then(|m| m.get(key).cloned())
     }
 
     /// Replace response status map
     pub fn set_res_status(&self, status: HashMap<String, String>) {
-        self.state.write().res_status = status;
+        let mut guard = self.state.write();
+        if status.is_empty() {
+            if let Some(ref mut m) = guard.res_status {
+                m.clear();
+            }
+        } else {
+            guard.res_status = Some(Box::new(status));
+        }
     }
 
     /// Get a clone of the response status map
     pub fn res_status(&self) -> HashMap<String, String> {
-        self.state.read().res_status.clone()
+        self.state
+            .read()
+            .res_status
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Set a single entry in the response status map
     pub fn set_res_status_value(&self, key: impl Into<String>, value: impl Into<String>) {
-        self.state.write().res_status.insert(key.into(), value.into());
+        let mut guard = self.state.write();
+        map_mut(&mut guard.res_status).insert(key.into(), value.into());
     }
 
     /// Get a single entry from the response status map
     pub fn res_status_value(&self, key: &str) -> Option<String> {
-        self.state.read().res_status.get(key).cloned()
+        self.state
+            .read()
+            .res_status
+            .as_deref()
+            .and_then(|m| m.get(key).cloned())
     }
 
     /// Replace request context map
     pub fn set_req_context(&self, context: HashMap<String, String>) {
-        self.state.write().req_context = context;
+        let mut guard = self.state.write();
+        if context.is_empty() {
+            if let Some(ref mut m) = guard.req_context {
+                m.clear();
+            }
+        } else {
+            guard.req_context = Some(Box::new(context));
+        }
+    }
+
+    /// Replace request context map via `&mut self` (lock-free when uniquely owned)
+    #[inline]
+    pub fn set_req_context_mut(&mut self, context: HashMap<String, String>) {
+        self.with_state_mut(|s| {
+            if context.is_empty() {
+                if let Some(ref mut m) = s.req_context {
+                    m.clear();
+                }
+            } else {
+                s.req_context = Some(Box::new(context));
+            }
+        });
     }
 
     /// Get a clone of the request context map
     pub fn req_context(&self) -> HashMap<String, String> {
-        self.state.read().req_context.clone()
+        self.state
+            .read()
+            .req_context
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Replace response context map
     pub fn set_res_context(&self, context: HashMap<String, String>) {
-        self.state.write().res_context = context;
+        let mut guard = self.state.write();
+        if context.is_empty() {
+            if let Some(ref mut m) = guard.res_context {
+                m.clear();
+            }
+        } else {
+            guard.res_context = Some(Box::new(context));
+        }
     }
 
     /// Get a clone of the response context map
     pub fn res_context(&self) -> HashMap<String, String> {
-        self.state.read().res_context.clone()
+        self.state
+            .read()
+            .res_context
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Set a single entry in the response context map
     pub fn set_res_context_value(&self, key: impl Into<String>, value: impl Into<String>) {
-        self.state.write().res_context.insert(key.into(), value.into());
+        let mut guard = self.state.write();
+        map_mut(&mut guard.res_context).insert(key.into(), value.into());
     }
 
     /// Get a single entry from the response context map
     pub fn res_context_value(&self, key: &str) -> Option<String> {
-        self.state.read().res_context.get(key).cloned()
+        self.state
+            .read()
+            .res_context
+            .as_deref()
+            .and_then(|m| m.get(key).cloned())
+    }
+
+    /// Merge any non-empty `res_status` and `res_context` entries from this `Context` into
+    /// the provided outgoing maps, bypassing `RwLock` locking when uniquely owned and doing
+    /// zero work when both maps are empty.
+    #[inline]
+    pub fn merge_response_meta_mut(
+        &mut self,
+        status: &mut HashMap<String, String>,
+        context: &mut HashMap<String, String>,
+    ) {
+        self.with_state_mut(|s| {
+            if let Some(ref m) = s.res_status {
+                if !m.is_empty() {
+                    for (k, v) in m.iter() {
+                        status.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if let Some(ref m) = s.res_context {
+                if !m.is_empty() {
+                    for (k, v) in m.iter() {
+                        context.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        });
     }
 
     // ---- Endpoint / Connection Info ----
@@ -295,11 +547,26 @@ impl Context {
 
     /// Set client IP (shared across clones)
     pub fn set_client_ip(&self, ip: impl Into<String>) {
-        self.state.write().client_ip = Some(ip.into());
+        self.state.write().client_ip = Some(Arc::from(ip.into()));
+    }
+
+    /// Set client IP from a pre-allocated connection-level `Arc<str>` (0 allocation)
+    #[inline]
+    pub fn set_client_ip_arc(&self, ip: Arc<str>) {
+        self.state.write().client_ip = Some(ip);
     }
 
     /// Get client IP
     pub fn client_ip(&self) -> Option<String> {
+        self.state
+            .read()
+            .client_ip
+            .as_deref()
+            .map(ToOwned::to_owned)
+    }
+
+    /// Get client IP as `Arc<str>` without copying
+    pub fn client_ip_arc(&self) -> Option<Arc<str>> {
         self.state.read().client_ip.clone()
     }
 
@@ -317,7 +584,7 @@ impl Context {
     pub fn set_peer_addr(&self, addr: SocketAddr) {
         let mut guard = self.state.write();
         guard.peer_addr = Some(addr);
-        guard.client_ip = Some(addr.ip().to_string());
+        guard.client_ip = Some(Arc::from(addr.ip().to_string()));
         guard.client_port = Some(addr.port());
     }
 
@@ -341,11 +608,10 @@ impl Context {
     /// Set dyeing key (updates shared state, `req_status[STATUS_DYED_KEY]`, and local cache)
     pub fn set_dyeing_key(&mut self, key: impl Into<String>) {
         let k = key.into();
-        {
-            let mut guard = self.state.write();
-            guard.req_status.insert(STATUS_DYED_KEY.to_string(), k.clone());
+        self.with_state_mut(|guard| {
+            map_mut(&mut guard.req_status).insert(STATUS_DYED_KEY.to_string(), k.clone());
             guard.dyeing_key = Some(k.clone());
-        }
+        });
         self.dyeing_key_cache = Some(k);
     }
 
@@ -353,7 +619,7 @@ impl Context {
     pub fn set_dyeing_key_shared(&self, key: impl Into<String>) {
         let k = key.into();
         let mut guard = self.state.write();
-        guard.req_status.insert(STATUS_DYED_KEY.to_string(), k.clone());
+        map_mut(&mut guard.req_status).insert(STATUS_DYED_KEY.to_string(), k.clone());
         guard.dyeing_key = Some(k);
     }
 
@@ -365,16 +631,22 @@ impl Context {
     /// Get dyeing key from shared state (checks `dyeing_key` and `req_status[STATUS_DYED_KEY]`)
     pub fn get_dyeing_key(&self) -> Option<String> {
         let guard = self.state.read();
-        guard
-            .dyeing_key
-            .clone()
-            .or_else(|| guard.req_status.get(STATUS_DYED_KEY).cloned())
+        guard.dyeing_key.clone().or_else(|| {
+            guard
+                .req_status
+                .as_deref()
+                .and_then(|m| m.get(STATUS_DYED_KEY).cloned())
+        })
     }
 
     /// Check if request is dyed
     pub fn is_dyed(&self) -> bool {
         let guard = self.state.read();
-        guard.dyeing_key.is_some() || guard.req_status.contains_key(STATUS_DYED_KEY)
+        guard.dyeing_key.is_some()
+            || guard
+                .req_status
+                .as_deref()
+                .is_some_and(|m| m.contains_key(STATUS_DYED_KEY))
     }
 
     /// Set dyeing user (aligned with TarsGo `SetDyeingUser`)
@@ -390,11 +662,10 @@ impl Context {
     /// Set trace key (updates shared state, `req_status[STATUS_TRACE_KEY]`, and local cache)
     pub fn set_trace_key(&mut self, key: impl Into<String>) {
         let k = key.into();
-        {
-            let mut guard = self.state.write();
-            guard.req_status.insert(STATUS_TRACE_KEY.to_string(), k.clone());
+        self.with_state_mut(|guard| {
+            map_mut(&mut guard.req_status).insert(STATUS_TRACE_KEY.to_string(), k.clone());
             guard.trace_key = Some(k.clone());
-        }
+        });
         self.trace_key_cache = Some(k);
     }
 
@@ -402,7 +673,7 @@ impl Context {
     pub fn set_trace_key_shared(&self, key: impl Into<String>) {
         let k = key.into();
         let mut guard = self.state.write();
-        guard.req_status.insert(STATUS_TRACE_KEY.to_string(), k.clone());
+        map_mut(&mut guard.req_status).insert(STATUS_TRACE_KEY.to_string(), k.clone());
         guard.trace_key = Some(k);
     }
 
@@ -414,16 +685,22 @@ impl Context {
     /// Get trace key from shared state (checks `trace_key` and `req_status[STATUS_TRACE_KEY]`)
     pub fn get_trace_key(&self) -> Option<String> {
         let guard = self.state.read();
-        guard
-            .trace_key
-            .clone()
-            .or_else(|| guard.req_status.get(STATUS_TRACE_KEY).cloned())
+        guard.trace_key.clone().or_else(|| {
+            guard
+                .req_status
+                .as_deref()
+                .and_then(|m| m.get(STATUS_TRACE_KEY).cloned())
+        })
     }
 
     /// Check if request is traced
     pub fn is_traced(&self) -> bool {
         let guard = self.state.read();
-        guard.trace_key.is_some() || guard.req_status.contains_key(STATUS_TRACE_KEY)
+        guard.trace_key.is_some()
+            || guard
+                .req_status
+                .as_deref()
+                .is_some_and(|m| m.contains_key(STATUS_TRACE_KEY))
     }
 
     // ---- Packet metadata & Client Hash ----
@@ -433,9 +710,21 @@ impl Context {
         self.state.write().packet_type = packet_type;
     }
 
+    /// Set packet type via `&mut self` (lock-free when uniquely owned)
+    #[inline]
+    pub fn set_packet_type_mut(&mut self, packet_type: i8) {
+        self.with_state_mut(|s| s.packet_type = packet_type);
+    }
+
     /// Get packet type
     pub fn packet_type(&self) -> i8 {
         self.state.read().packet_type
+    }
+
+    /// Get packet type via `&mut self` (lock-free when uniquely owned)
+    #[inline]
+    pub fn packet_type_mut(&mut self) -> i8 {
+        self.with_state_mut(|s| s.packet_type)
     }
 
     /// Set receive package timestamp (Unix epoch ms)
@@ -443,9 +732,21 @@ impl Context {
         self.state.write().recv_pkg_ts = ts;
     }
 
+    /// Set receive package timestamp via `&mut self` (lock-free when uniquely owned)
+    #[inline]
+    pub fn set_recv_pkg_ts_mut(&mut self, ts: i64) {
+        self.with_state_mut(|s| s.recv_pkg_ts = ts);
+    }
+
     /// Get receive package timestamp (Unix epoch ms)
     pub fn recv_pkg_ts(&self) -> i64 {
         self.state.read().recv_pkg_ts
+    }
+
+    /// Get receive package timestamp via `&mut self` (lock-free when uniquely owned)
+    #[inline]
+    pub fn recv_pkg_ts_mut(&mut self) -> i64 {
+        self.with_state_mut(|s| s.recv_pkg_ts)
     }
 
     /// Set client hash routing parameters (`is_hash = true`)
@@ -558,5 +859,29 @@ mod tests {
         assert_eq!(ctx.peer_addr(), Some(addr));
         assert_eq!(ctx.client_ip(), Some("127.0.0.1".to_string()));
         assert_eq!(ctx.client_port(), Some(54321));
+    }
+
+    #[test]
+    fn test_reset_for_server_reuses_and_isolates() {
+        let ip: Arc<str> = Arc::from("127.0.0.1");
+        let now = Instant::now();
+        let mut ctx = Context::new_server(Arc::clone(&ip), 1234, 1000, now);
+        ctx.set_res_status_value("k", "v");
+        ctx.set_packet_type_mut(1);
+
+        // Uniquely owned -> resets in place
+        ctx.reset_for_server(&ip, 1234, 2000, now);
+        assert!(ctx.res_status().is_empty());
+        assert_eq!(ctx.packet_type_mut(), 0);
+        assert_eq!(ctx.recv_pkg_ts_mut(), 2000);
+        assert_eq!(ctx.client_ip(), Some("127.0.0.1".to_string()));
+
+        // Shared clone held -> allocates fresh state without clobbering clone
+        let leaked = ctx.clone();
+        leaked.set_res_status_value("old", "1");
+        ctx.reset_for_server(&ip, 1234, 3000, now);
+        assert_eq!(leaked.res_status_value("old"), Some("1".to_string()));
+        assert!(ctx.res_status().is_empty());
+        assert_eq!(ctx.recv_pkg_ts_mut(), 3000);
     }
 }

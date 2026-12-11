@@ -20,8 +20,8 @@ pub struct RequestPacket {
     pub s_servant_name: String,
     /// Function name (tag 6, required)
     pub s_func_name: String,
-    /// Request buffer (tag 7, required)
-    pub s_buffer: Vec<u8>,
+    /// Request buffer (tag 7, required; zero-copy `Bytes` when decoded via `decode_framed_bytes`)
+    pub s_buffer: Bytes,
     /// Timeout in milliseconds (tag 8, required)
     pub i_timeout: i32,
     /// Context map (tag 9, required)
@@ -67,7 +67,9 @@ fn unwrap_maybe_framed(data: &[u8]) -> Result<&[u8]> {
         // Raw RequestPacket/ResponsePacket TLV always begins at tag 1 (high nibble 0x1_).
         // If byte 0 is 0x00 and header_len looks like a packet length prefix, this is a truncated
         // or extra-trailing framed buffer rather than a valid raw packet.
-        if data[0] == 0 && (header_len < 4 || header_len > data.len() || header_len > max_package_length()) {
+        if data[0] == 0
+            && (header_len < 4 || header_len > data.len() || header_len > max_package_length())
+        {
             return Err(TarsError::Codec(format!(
                 "invalid or truncated framed packet: header_len={}, actual_len={}",
                 header_len,
@@ -88,7 +90,7 @@ impl RequestPacket {
             i_request_id: 0,
             s_servant_name: String::new(),
             s_func_name: String::new(),
-            s_buffer: Vec::new(),
+            s_buffer: Bytes::new(),
             i_timeout: tars_core::consts::DEFAULT_ASYNC_TIMEOUT as i32,
             context: HashMap::new(),
             status: HashMap::new(),
@@ -96,38 +98,40 @@ impl RequestPacket {
     }
 
     /// Check if packet has a specific message type flag
+    #[inline]
     pub fn has_message_type(&self, msg_type: i32) -> bool {
         (self.i_message_type & msg_type) != 0
     }
 
     /// Add a message type flag
+    #[inline]
     pub fn add_message_type(&mut self, msg_type: i32) {
         self.i_message_type |= msg_type;
     }
 
     /// Check if this is a oneway request
+    #[inline]
     pub fn is_oneway(&self) -> bool {
         self.c_packet_type == tars_core::consts::TARS_ONEWAY
     }
 
     /// Encode to bytes with 4-byte length prefix
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut buf = Buffer::with_length_prefix(256);
+        let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
         self.write_to(&mut buf)?;
         Ok(buf.finish_with_length())
     }
 
     /// Encode to a zero-copy [`PacketBuf`] with 4-byte length prefix.
     ///
-    /// Small packets (`s_buffer.len() < ZERO_COPY_BODY_THRESHOLD`) are packed into a single
-    /// contiguous `Bytes`; large packets use 3-segment scatter-gather (`head + body + tail`).
+    /// Small packets (`<= 256 B` wire size) use zero-allocation [`PacketBuf::Inline`] via
+    /// thread-local scratch buffering; large packets (`s_buffer.len() >= ZERO_COPY_BODY_THRESHOLD`)
+    /// use 3-segment scatter-gather (`head + body + tail`) with O(1) `Bytes` cloning.
     pub fn encode_packet(&self) -> Result<PacketBuf> {
         if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
-            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
-            self.write_to(&mut buf)?;
-            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+            Buffer::encode_tls_packet(128 + self.s_buffer.len(), |buf| self.write_to(buf))
         } else {
-            self.encode_composite_with_body(Bytes::copy_from_slice(&self.s_buffer))
+            self.encode_composite_with_body(self.s_buffer.clone())
         }
     }
 
@@ -135,11 +139,9 @@ impl RequestPacket {
     /// when `s_buffer.len() >= ZERO_COPY_BODY_THRESHOLD`.
     pub fn encode_into_packet(self) -> Result<PacketBuf> {
         if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
-            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
-            self.write_to(&mut buf)?;
-            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+            Buffer::encode_tls_packet(128 + self.s_buffer.len(), |buf| self.write_to(buf))
         } else {
-            let body = Bytes::from(self.s_buffer);
+            let body = self.s_buffer;
             let mut head_buf = Buffer::with_length_prefix(128);
             head_buf.write_int16(self.i_version, 1)?;
             head_buf.write_int8(self.c_packet_type, 2)?;
@@ -166,11 +168,9 @@ impl RequestPacket {
     /// metadata fields intact on `self`).
     pub fn encode_take_body(&mut self) -> Result<PacketBuf> {
         if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
-            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
-            self.write_to(&mut buf)?;
-            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+            Buffer::encode_tls_packet(128 + self.s_buffer.len(), |buf| self.write_to(buf))
         } else {
-            let body = Bytes::from(std::mem::take(&mut self.s_buffer));
+            let body = std::mem::take(&mut self.s_buffer);
             self.encode_composite_with_body(body)
         }
     }
@@ -211,6 +211,14 @@ impl RequestPacket {
         Ok(())
     }
 
+    /// Zero-copy decode of a framed `Bytes` packet: validates and strips the 4-byte length prefix
+    /// and slices `s_buffer` directly out of `frame` without copying the payload bytes.
+    pub fn decode_framed_bytes(frame: Bytes) -> Result<Self> {
+        let body = strip_framed_header(&frame)?;
+        let mut reader = Reader::new(body);
+        Self::read_from_bytes(&mut reader, &frame, 4)
+    }
+
     /// Decode a framed packet (validates and strips the 4-byte length prefix)
     pub fn decode_framed(data: &[u8]) -> Result<Self> {
         let body = strip_framed_header(data)?;
@@ -225,20 +233,60 @@ impl RequestPacket {
         Self::read_from(&mut reader)
     }
 
+    /// Read packet from reader with zero-copy `Bytes` slicing for `s_buffer`.
+    pub fn read_from_bytes(
+        reader: &mut Reader,
+        backing: &Bytes,
+        backing_offset: usize,
+    ) -> Result<Self> {
+        let i_version = reader.read_int16(1, true)?;
+        let c_packet_type = reader.read_int8(2, true)?;
+        let i_message_type = reader.read_int32(3, true)?;
+        let i_request_id = reader.read_int32(4, true)?;
+        let s_servant_name = reader.read_string(5, true)?;
+        let s_func_name = reader.read_string(6, true)?;
+        let s_buffer = reader.read_bytes_from(backing, backing_offset, 7, true)?;
+        let i_timeout = reader.read_int32(8, true)?;
+        let context = reader.read_string_map(9, true)?;
+        let status = reader.read_string_map(10, true)?;
+        Ok(Self {
+            i_version,
+            c_packet_type,
+            i_message_type,
+            i_request_id,
+            s_servant_name,
+            s_func_name,
+            s_buffer,
+            i_timeout,
+            context,
+            status,
+        })
+    }
+
     /// Read packet from reader (strictly enforces `require = true` on tags 1..=10 per `RequestF.tars`)
     pub fn read_from(reader: &mut Reader) -> Result<Self> {
-        let mut packet = Self::new();
-        packet.i_version = reader.read_int16(1, true)?;
-        packet.c_packet_type = reader.read_int8(2, true)?;
-        packet.i_message_type = reader.read_int32(3, true)?;
-        packet.i_request_id = reader.read_int32(4, true)?;
-        packet.s_servant_name = reader.read_string(5, true)?;
-        packet.s_func_name = reader.read_string(6, true)?;
-        packet.s_buffer = reader.read_bytes(7, true)?;
-        packet.i_timeout = reader.read_int32(8, true)?;
-        packet.context = reader.read_string_map(9, true)?;
-        packet.status = reader.read_string_map(10, true)?;
-        Ok(packet)
+        let i_version = reader.read_int16(1, true)?;
+        let c_packet_type = reader.read_int8(2, true)?;
+        let i_message_type = reader.read_int32(3, true)?;
+        let i_request_id = reader.read_int32(4, true)?;
+        let s_servant_name = reader.read_string(5, true)?;
+        let s_func_name = reader.read_string(6, true)?;
+        let s_buffer = reader.read_bytes_owned(7, true)?;
+        let i_timeout = reader.read_int32(8, true)?;
+        let context = reader.read_string_map(9, true)?;
+        let status = reader.read_string_map(10, true)?;
+        Ok(Self {
+            i_version,
+            c_packet_type,
+            i_message_type,
+            i_request_id,
+            s_servant_name,
+            s_func_name,
+            s_buffer,
+            i_timeout,
+            context,
+            status,
+        })
     }
 }
 
@@ -255,8 +303,8 @@ pub struct ResponsePacket {
     pub i_message_type: i32,
     /// Return code: 0=success (tag 5, required)
     pub i_ret: i32,
-    /// Response buffer (tag 6, required)
-    pub s_buffer: Vec<u8>,
+    /// Response buffer (tag 6, required; zero-copy `Bytes` when decoded via `decode_framed_bytes`)
+    pub s_buffer: Bytes,
     /// Status map (tag 7, required)
     pub status: HashMap<String, String>,
     /// Result description (tag 8, optional)
@@ -274,22 +322,23 @@ impl ResponsePacket {
             i_request_id: 0,
             i_message_type: 0,
             i_ret: 0,
-            s_buffer: Vec::new(),
+            s_buffer: Bytes::new(),
             status: HashMap::new(),
             s_result_desc: String::new(),
             context: HashMap::new(),
         }
     }
 
-    /// Create a success response
-    pub fn success(request_id: i32, buffer: Vec<u8>) -> Self {
+    /// Create a success response (accepts `Bytes`, `Vec<u8>`, `&'static [u8]`, etc.)
+    #[inline]
+    pub fn success(request_id: i32, buffer: impl Into<Bytes>) -> Self {
         Self {
             i_version: tars_core::consts::TARS_VERSION,
             c_packet_type: tars_core::consts::TARS_NORMAL,
             i_request_id: request_id,
             i_message_type: 0,
             i_ret: tars_core::consts::TARS_SERVER_SUCCESS,
-            s_buffer: buffer,
+            s_buffer: buffer.into(),
             status: HashMap::new(),
             s_result_desc: String::new(),
             context: HashMap::new(),
@@ -304,7 +353,7 @@ impl ResponsePacket {
             i_request_id: request_id,
             i_message_type: 0,
             i_ret: ret,
-            s_buffer: Vec::new(),
+            s_buffer: Bytes::new(),
             status: HashMap::new(),
             s_result_desc: desc.to_string(),
             context: HashMap::new(),
@@ -338,7 +387,7 @@ impl ResponsePacket {
             i_request_id: 0,
             i_message_type: 0,
             i_ret: 0,
-            s_buffer: Vec::new(),
+            s_buffer: Bytes::new(),
             status: HashMap::new(),
             s_result_desc: tars_core::consts::RECONNECT_MSG.to_string(),
             context: HashMap::new(),
@@ -347,6 +396,7 @@ impl ResponsePacket {
 
     /// Preserve protocol metadata (`i_version`, `c_packet_type`, `i_message_type`, `status`, `context`)
     /// on this response packet.
+    #[inline]
     pub fn with_meta(
         mut self,
         i_version: i16,
@@ -364,13 +414,14 @@ impl ResponsePacket {
     }
 
     /// Check if response is successful
+    #[inline]
     pub fn is_success(&self) -> bool {
         self.i_ret == tars_core::consts::TARS_SERVER_SUCCESS
     }
 
     /// Encode to bytes with 4-byte length prefix
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut buf = Buffer::with_length_prefix(256);
+        let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
         self.write_to(&mut buf)?;
         Ok(buf.finish_with_length())
     }
@@ -378,12 +429,9 @@ impl ResponsePacket {
     /// Encode to a zero-copy [`PacketBuf`] with 4-byte length prefix.
     pub fn encode_packet(&self) -> Result<PacketBuf> {
         if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
-            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
-            self.write_to(&mut buf)?;
-            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+            Buffer::encode_tls_packet(64 + self.s_buffer.len(), |buf| self.write_to(buf))
         } else {
-            let body = Bytes::copy_from_slice(&self.s_buffer);
-            self.encode_composite_with_body(body)
+            self.encode_composite_with_body(self.s_buffer.clone())
         }
     }
 
@@ -391,11 +439,9 @@ impl ResponsePacket {
     /// when `s_buffer.len() >= ZERO_COPY_BODY_THRESHOLD`.
     pub fn encode_into_packet(self) -> Result<PacketBuf> {
         if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
-            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
-            self.write_to(&mut buf)?;
-            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+            Buffer::encode_tls_packet(64 + self.s_buffer.len(), |buf| self.write_to(buf))
         } else {
-            let body = Bytes::from(self.s_buffer);
+            let body = self.s_buffer;
             let mut head_buf = Buffer::with_length_prefix(64);
             head_buf.write_int16(self.i_version, 1)?;
             head_buf.write_int8(self.c_packet_type, 2)?;
@@ -425,11 +471,9 @@ impl ResponsePacket {
     /// metadata fields intact on `self`).
     pub fn encode_take_body(&mut self) -> Result<PacketBuf> {
         if self.s_buffer.len() < ZERO_COPY_BODY_THRESHOLD {
-            let mut buf = Buffer::with_length_prefix(128 + self.s_buffer.len());
-            self.write_to(&mut buf)?;
-            Ok(PacketBuf::Single(buf.finish_with_length_bytes()))
+            Buffer::encode_tls_packet(64 + self.s_buffer.len(), |buf| self.write_to(buf))
         } else {
-            let body = Bytes::from(std::mem::take(&mut self.s_buffer));
+            let body = std::mem::take(&mut self.s_buffer);
             self.encode_composite_with_body(body)
         }
     }
@@ -526,6 +570,14 @@ impl ResponsePacket {
         Ok(())
     }
 
+    /// Zero-copy decode of a framed `Bytes` response packet: validates and strips the 4-byte
+    /// length prefix and slices `s_buffer` directly out of `frame` without copying payload bytes.
+    pub fn decode_framed_bytes(frame: Bytes) -> Result<Self> {
+        let body = strip_framed_header(&frame)?;
+        let mut reader = Reader::new(body);
+        Self::read_from_bytes(&mut reader, &frame, 4)
+    }
+
     /// Decode a framed packet (validates and strips the 4-byte length prefix)
     pub fn decode_framed(data: &[u8]) -> Result<Self> {
         let body = strip_framed_header(data)?;
@@ -540,20 +592,61 @@ impl ResponsePacket {
         Self::read_from(&mut reader)
     }
 
+    /// Read packet from reader with zero-copy `Bytes` slicing for `s_buffer`.
+    pub fn read_from_bytes(
+        reader: &mut Reader,
+        backing: &Bytes,
+        backing_offset: usize,
+    ) -> Result<Self> {
+        let i_version = reader.read_int16(1, true)?;
+        let c_packet_type = reader.read_int8(2, true)?;
+        let i_request_id = reader.read_int32(3, true)?;
+        let i_message_type = reader.read_int32(4, true)?;
+        let i_ret = reader.read_int32(5, true)?;
+        let s_buffer = reader.read_bytes_from(backing, backing_offset, 6, true)?;
+        let status = reader.read_string_map(7, true)?;
+        let mut s_result_desc = String::new();
+        reader.read_string_into(&mut s_result_desc, 8, false)?;
+        let mut context = HashMap::new();
+        reader.read_string_map_into(&mut context, 9, false)?;
+        Ok(Self {
+            i_version,
+            c_packet_type,
+            i_request_id,
+            i_message_type,
+            i_ret,
+            s_buffer,
+            status,
+            s_result_desc,
+            context,
+        })
+    }
+
     /// Read packet from reader (strictly enforces `require = true` on tags 1..=7 per `RequestF.tars`;
     /// only tags 8 and 9 are optional).
     pub fn read_from(reader: &mut Reader) -> Result<Self> {
-        let mut packet = Self::new();
-        packet.i_version = reader.read_int16(1, true)?;
-        packet.c_packet_type = reader.read_int8(2, true)?;
-        packet.i_request_id = reader.read_int32(3, true)?;
-        packet.i_message_type = reader.read_int32(4, true)?;
-        packet.i_ret = reader.read_int32(5, true)?;
-        packet.s_buffer = reader.read_bytes(6, true)?;
-        packet.status = reader.read_string_map(7, true)?;
-        reader.read_string_into(&mut packet.s_result_desc, 8, false)?;
-        reader.read_string_map_into(&mut packet.context, 9, false)?;
-        Ok(packet)
+        let i_version = reader.read_int16(1, true)?;
+        let c_packet_type = reader.read_int8(2, true)?;
+        let i_request_id = reader.read_int32(3, true)?;
+        let i_message_type = reader.read_int32(4, true)?;
+        let i_ret = reader.read_int32(5, true)?;
+        let s_buffer = reader.read_bytes_owned(6, true)?;
+        let status = reader.read_string_map(7, true)?;
+        let mut s_result_desc = String::new();
+        reader.read_string_into(&mut s_result_desc, 8, false)?;
+        let mut context = HashMap::new();
+        reader.read_string_map_into(&mut context, 9, false)?;
+        Ok(Self {
+            i_version,
+            c_packet_type,
+            i_request_id,
+            i_message_type,
+            i_ret,
+            s_buffer,
+            status,
+            s_result_desc,
+            context,
+        })
     }
 }
 
@@ -589,7 +682,7 @@ mod tests {
         let rsp = ResponsePacket::success(123, vec![1, 2, 3]);
         assert!(rsp.is_success());
         assert_eq!(rsp.i_request_id, 123);
-        assert_eq!(rsp.s_buffer, vec![1, 2, 3]);
+        assert_eq!(&rsp.s_buffer[..], &[1, 2, 3]);
     }
 
     #[test]
@@ -630,7 +723,10 @@ mod tests {
             context,
         );
         let decoded = ResponsePacket::decode_framed(&rsp.encode().unwrap()).unwrap();
-        assert_eq!(decoded.i_message_type, tars_core::consts::TARS_MESSAGE_TYPE_DYED);
+        assert_eq!(
+            decoded.i_message_type,
+            tars_core::consts::TARS_MESSAGE_TYPE_DYED
+        );
         assert_eq!(decoded.status.get("k").map(String::as_str), Some("v"));
         assert_eq!(decoded.context.get("ck").map(String::as_str), Some("cv"));
     }
@@ -650,7 +746,7 @@ mod tests {
         let as_req = RequestPacket::decode_framed(&bytes).unwrap();
         assert_eq!(as_req.i_version, tars_core::consts::TUP_VERSION);
         assert_eq!(as_req.i_request_id, 77);
-        assert_eq!(as_req.s_buffer, vec![9, 8, 7]);
+        assert_eq!(&as_req.s_buffer[..], &[9, 8, 7]);
         assert_eq!(as_req.status.get("st").map(String::as_str), Some("1"));
     }
 
@@ -669,23 +765,33 @@ mod tests {
     }
 
     #[test]
-    fn test_packet_buf_zero_copy_composite_matches_contiguous_wire_bytes() {
-        // Small payload -> Single
+    fn test_packet_buf_inline_single_composite_and_zero_copy_decode() {
+        // Small payload (<= 256 B wire size) -> Inline (zero heap allocation)
         let mut small_req = RequestPacket::new();
         small_req.i_request_id = 11;
         small_req.s_servant_name = "Test.App.Obj".into();
         small_req.s_func_name = "ping".into();
-        small_req.s_buffer = vec![1, 2, 3, 4];
+        small_req.s_buffer = Bytes::from_static(&[1, 2, 3, 4]);
         let small_pkt = small_req.encode_packet().unwrap();
-        assert!(matches!(small_pkt, PacketBuf::Single(_)));
+        assert!(matches!(small_pkt, PacketBuf::Inline { .. }));
         assert_eq!(small_pkt.to_vec(), small_req.encode().unwrap());
+
+        // Medium payload (257..4096 B) -> Single
+        let mut med_req = RequestPacket::new();
+        med_req.i_request_id = 12;
+        med_req.s_servant_name = "Test.App.Obj".into();
+        med_req.s_func_name = "echo".into();
+        med_req.s_buffer = Bytes::from(vec![0x55; 512]);
+        let med_pkt = med_req.encode_packet().unwrap();
+        assert!(matches!(med_pkt, PacketBuf::Single(_)));
+        assert_eq!(med_pkt.to_vec(), med_req.encode().unwrap());
 
         // Large payload (>= 4096) -> 3-segment Composite, byte-for-byte identical to encode()
         let mut large_req = RequestPacket::new();
         large_req.i_request_id = 22;
         large_req.s_servant_name = "Test.App.Obj".into();
         large_req.s_func_name = "echo".into();
-        large_req.s_buffer = vec![0xAB; ZERO_COPY_BODY_THRESHOLD + 512];
+        large_req.s_buffer = Bytes::from(vec![0xAB; ZERO_COPY_BODY_THRESHOLD + 512]);
         large_req.i_timeout = 5000;
         large_req.context.insert("k".into(), "v".into());
         large_req.status.insert("s".into(), "1".into());
@@ -694,12 +800,19 @@ mod tests {
         assert!(matches!(composite_req, PacketBuf::Composite { .. }));
         assert_eq!(composite_req.len(), expected_req.len());
         assert_eq!(composite_req.to_vec(), expected_req);
-        let decoded_req = RequestPacket::decode_framed(&composite_req.to_vec()).unwrap();
+
+        // Zero-copy decode_framed_bytes slices directly into the backing frame buffer
+        let req_frame = Bytes::from(expected_req);
+        let frame_start = req_frame.as_ptr() as usize;
+        let frame_end = frame_start + req_frame.len();
+        let decoded_req = RequestPacket::decode_framed_bytes(req_frame).unwrap();
         assert_eq!(decoded_req.i_request_id, 22);
         assert_eq!(decoded_req.s_buffer.len(), ZERO_COPY_BODY_THRESHOLD + 512);
+        let body_ptr = decoded_req.s_buffer.as_ptr() as usize;
+        assert!(body_ptr >= frame_start && body_ptr + decoded_req.s_buffer.len() <= frame_end);
         assert_eq!(decoded_req.context.get("k").map(String::as_str), Some("v"));
 
-        // Large response (>= 4096) -> 3-segment Composite, byte-for-byte identical to encode()
+        // Large response (>= 4096) -> 3-segment Composite + zero-copy decode_framed_bytes
         let mut status = HashMap::new();
         status.insert("st".into(), "ok".into());
         let mut context = HashMap::new();
@@ -711,9 +824,15 @@ mod tests {
         assert!(matches!(composite_rsp, PacketBuf::Composite { .. }));
         assert_eq!(composite_rsp.len(), expected_rsp.len());
         assert_eq!(composite_rsp.to_vec(), expected_rsp);
-        let decoded_rsp = ResponsePacket::decode_framed(&composite_rsp.to_vec()).unwrap();
+
+        let rsp_frame = Bytes::from(expected_rsp);
+        let rsp_start = rsp_frame.as_ptr() as usize;
+        let rsp_end = rsp_start + rsp_frame.len();
+        let decoded_rsp = ResponsePacket::decode_framed_bytes(rsp_frame).unwrap();
         assert_eq!(decoded_rsp.i_request_id, 22);
         assert_eq!(decoded_rsp.s_buffer.len(), ZERO_COPY_BODY_THRESHOLD + 1024);
+        let rsp_body_ptr = decoded_rsp.s_buffer.as_ptr() as usize;
+        assert!(rsp_body_ptr >= rsp_start && rsp_body_ptr + decoded_rsp.s_buffer.len() <= rsp_end);
         assert_eq!(decoded_rsp.status.get("st").map(String::as_str), Some("ok"));
         assert_eq!(decoded_rsp.context.get("ck").map(String::as_str), Some("cv"));
     }

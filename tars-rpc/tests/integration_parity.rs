@@ -200,7 +200,7 @@ async fn test_client_filter_modifies_hash_before_adapter_selection() {
             .invoke(Context::new(), "echo", vec![], HashMap::new(), HashMap::new())
             .await
             .unwrap();
-        seen_nodes.insert(String::from_utf8(rsp.s_buffer).unwrap());
+        seen_nodes.insert(String::from_utf8(rsp.s_buffer.to_vec()).unwrap());
     }
     assert_eq!(
         seen_nodes.len(),
@@ -251,7 +251,7 @@ async fn test_communicator_set_routing_appcache_fallback_and_trace_propagation()
         .invoke(ctx, "echo", vec![], HashMap::new(), HashMap::new())
         .await
         .unwrap();
-    assert_eq!(String::from_utf8(rsp_def.s_buffer).unwrap(), "default");
+    assert_eq!(String::from_utf8(rsp_def.s_buffer.to_vec()).unwrap(), "default");
     assert_eq!(*last_dye.lock(), Some("dye-user-42".to_string()));
     let got_trace = last_trace.lock().clone().expect("trace key must propagate");
     assert!(
@@ -274,7 +274,7 @@ async fn test_communicator_set_routing_appcache_fallback_and_trace_propagation()
         .invoke(Context::new(), "echo", vec![], HashMap::new(), HashMap::new())
         .await
         .unwrap();
-    assert_eq!(String::from_utf8(rsp_set.s_buffer).unwrap(), "set-sz-a-1");
+    assert_eq!(String::from_utf8(rsp_set.s_buffer.to_vec()).unwrap(), "set-sz-a-1");
     assert!(!Arc::ptr_eq(p_default.pool(), p_set.pool()));
 
     // 3. New Communicator with failing registry falls back to persisted `.tarsdat` AppCache!
@@ -291,7 +291,7 @@ async fn test_communicator_set_routing_appcache_fallback_and_trace_propagation()
         .invoke(Context::new(), "echo", vec![], HashMap::new(), HashMap::new())
         .await
         .unwrap();
-    assert_eq!(String::from_utf8(rsp_cached.s_buffer).unwrap(), "default");
+    assert_eq!(String::from_utf8(rsp_cached.s_buffer.to_vec()).unwrap(), "default");
 
     s_def.shutdown().await;
     s_set.shutdown().await;
@@ -369,7 +369,7 @@ async fn test_stat_reporter_wired_via_communicator_and_application_registrar_lif
         .invoke(Context::new(), "hello", vec![], HashMap::new(), HashMap::new())
         .await
         .unwrap();
-    assert_eq!(String::from_utf8(rsp.s_buffer).unwrap(), "app-dispatch");
+    assert_eq!(String::from_utf8(rsp.s_buffer.to_vec()).unwrap(), "app-dispatch");
 
     proxy
         .invoke_oneway(Context::new(), "hello", vec![], HashMap::new(), HashMap::new())

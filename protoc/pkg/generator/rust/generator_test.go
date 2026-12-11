@@ -442,19 +442,19 @@ module RpcTest {
 
 	// tars_ping intercept
 	assertContains(t, code, `if __req.s_func_name == "tars_ping"`)
-	// Framed decode
-	assertContains(t, code, "RequestPacket::decode_framed(pkg)")
+	// Zero-copy framed decode & owned inline poll hook
+	assertContains(t, code, "RequestPacket::decode_framed_bytes(pkg)")
+	assertContains(t, code, "fn invoke_packet_owned(")
 	// Queue timeout check
-	assertContains(t, code, "if ctx.is_expired()")
+	assertContains(t, code, "if __expired {")
 	assertContains(t, code, "consts::TARS_SERVER_QUEUE_TIMEOUT")
 	// Bitflag checks for dyeing & trace
 	assertContains(t, code, "__req.has_message_type(consts::TARS_MESSAGE_TYPE_DYED)")
 	assertContains(t, code, "__req.has_message_type(consts::TARS_MESSAGE_TYPE_TRACE)")
-	// Status & context propagation
-	assertContains(t, code, "ctx.set_req_status(__req.status.clone());")
-	assertContains(t, code, "ctx.set_req_context(__req.context.clone());")
-	assertContains(t, code, "ctx.res_status(),")
-	assertContains(t, code, "ctx.res_context(),")
+	// Status & context propagation (lock-free & empty-skipping fast paths)
+	assertContains(t, code, "ctx.set_req_status_mut(__req.status.clone());")
+	assertContains(t, code, "ctx.set_req_context_mut(__req.context.clone());")
+	assertContains(t, code, "ctx.merge_response_meta_mut(&mut __rsp.status, &mut __rsp.context);")
 	// TUP v3 & JSON v5
 	assertContains(t, code, "consts::TUP_VERSION => {")
 	assertContains(t, code, "UniAttribute::decode(&mut __reader)?")
@@ -498,8 +498,8 @@ module ProxyTest {
 	assertContains(t, code, "pub async fn query_with_context(")
 	assertContains(t, code, "ctx.set_res_status(__resp.status.clone());")
 	assertContains(t, code, "ctx.set_res_context(__resp.context.clone());")
-	assertContains(t, code, "*req_status = __resp.status.clone();")
-	assertContains(t, code, "*req_context = __resp.context.clone();")
+	assertContains(t, code, "*req_status = __resp.status;")
+	assertContains(t, code, "*req_context = __resp.context;")
 
 	// Out parameter encoded as default at its 1-based tag (tag 3) on client request
 	assertContains(t, code, "let __default_out_names: Vec<String> = Default::default();")

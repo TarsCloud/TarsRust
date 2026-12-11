@@ -1,7 +1,8 @@
 //! Reader for reading Tars encoded data
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use byteorder::{BigEndian, ReadBytesExt};
+use bytes::Bytes;
 use crate::{Result, TarsError};
 use super::types::{TarsType, Head};
 
@@ -601,9 +602,12 @@ impl<'a> Reader<'a> {
                     }
                 };
 
-                let mut buf = vec![0u8; len];
-                self.cursor.read_exact(&mut buf).map_err(codec_eof)?;
-                *val = buf;
+                let start = self.position();
+                let end = start + len;
+                let slice = &self.data[start..end];
+                self.cursor.set_position(end as u64);
+                val.clear();
+                val.extend_from_slice(slice);
                 Ok(true)
             }
         }
@@ -616,14 +620,61 @@ impl<'a> Reader<'a> {
         Ok(val)
     }
 
+    /// Read a borrowed UTF-8 string slice directly from the underlying buffer without copying.
+    pub fn read_string_slice(&mut self, tag: u8, require: bool) -> Result<Option<&'a str>> {
+        match self.skip_to_tag(tag)? {
+            None => {
+                if require {
+                    Err(TarsError::Codec(format!("required tag {} not found", tag)))
+                } else {
+                    Ok(None)
+                }
+            }
+            Some(head) => {
+                let len = match head.ty {
+                    TarsType::String1 => {
+                        let n = self.cursor.read_u8().map_err(codec_eof)? as usize;
+                        if n > self.remaining() {
+                            return Err(TarsError::Codec(format!(
+                                "string length {} exceeds remaining {} bytes",
+                                n,
+                                self.remaining()
+                            )));
+                        }
+                        n
+                    }
+                    TarsType::String4 => {
+                        let n = self.cursor.read_u32::<BigEndian>().map_err(codec_eof)?;
+                        self.check_byte_len_u32(n)?
+                    }
+                    _ => {
+                        return Err(TarsError::Codec(format!(
+                            "type mismatch for string: {:?}",
+                            head.ty
+                        )))
+                    }
+                };
+                let start = self.position();
+                let end = start + len;
+                let slice = &self.data[start..end];
+                self.cursor.set_position(end as u64);
+                let s = std::str::from_utf8(slice)
+                    .map_err(|e| TarsError::Codec(format!("invalid UTF-8: {}", e)))?;
+                Ok(Some(s))
+            }
+        }
+    }
+
     /// Read UTF-8 string into `val`. Leaves `*val` untouched and returns `Ok(false)` when absent and `!require`.
     pub fn read_string_into(&mut self, val: &mut String, tag: u8, require: bool) -> Result<bool> {
-        let mut raw = Vec::new();
-        if !self.read_string_bytes_into(&mut raw, tag, require)? {
-            return Ok(false);
+        match self.read_string_slice(tag, require)? {
+            Some(s) => {
+                val.clear();
+                val.push_str(s);
+                Ok(true)
+            }
+            None => Ok(false),
         }
-        *val = String::from_utf8(raw).map_err(|e| TarsError::Codec(format!("invalid UTF-8: {}", e)))?;
-        Ok(true)
     }
 
     /// Read string value
@@ -687,9 +738,12 @@ impl<'a> Reader<'a> {
                     }
                     let raw_len = self.read_int32(0, true)?;
                     let len = self.check_len(raw_len, 1)?;
-                    let mut buf = vec![0u8; len];
-                    self.cursor.read_exact(&mut buf).map_err(codec_eof)?;
-                    *val = buf;
+                    let start = self.position();
+                    let end = start + len;
+                    let slice = &self.data[start..end];
+                    self.cursor.set_position(end as u64);
+                    val.clear();
+                    val.extend_from_slice(slice);
                     Ok(true)
                 }
                 TarsType::List => {
@@ -740,6 +794,93 @@ impl<'a> Reader<'a> {
         let mut val = Vec::new();
         self.read_bytes_into(&mut val, tag, require)?;
         Ok(val)
+    }
+
+    /// Read bytes value (`SimpleList` or `List`) as [`Bytes`], using zero-copy slicing into
+    /// `backing` (at `backing_offset`) when the field is encoded as a `SimpleList`.
+    pub fn read_bytes_from(
+        &mut self,
+        backing: &Bytes,
+        backing_offset: usize,
+        tag: u8,
+        require: bool,
+    ) -> Result<Bytes> {
+        match self.skip_to_tag(tag)? {
+            None => {
+                if require {
+                    Err(TarsError::Codec(format!("required tag {} not found", tag)))
+                } else {
+                    Ok(Bytes::new())
+                }
+            }
+            Some(head) => match head.ty {
+                TarsType::SimpleList => {
+                    let inner_head = self.read_head()?;
+                    if inner_head.ty != TarsType::Byte || inner_head.tag != 0 {
+                        return Err(TarsError::Codec(format!(
+                            "invalid simple list inner head: type={:?}, tag={}",
+                            inner_head.ty, inner_head.tag
+                        )));
+                    }
+                    let raw_len = self.read_int32(0, true)?;
+                    let len = self.check_len(raw_len, 1)?;
+                    let start = self.position();
+                    let end = start + len;
+                    self.cursor.set_position(end as u64);
+                    if len == 0 {
+                        Ok(Bytes::new())
+                    } else {
+                        Ok(backing.slice(backing_offset + start..backing_offset + end))
+                    }
+                }
+                TarsType::List => {
+                    let raw_len = self.read_int32(0, true)?;
+                    let len = self.check_len(raw_len, 1)?;
+                    let mut buf = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        let item_head = self.read_head()?;
+                        if item_head.tag != 0 {
+                            return Err(TarsError::Codec(format!(
+                                "invalid byte array element tag: {} (expected 0)",
+                                item_head.tag
+                            )));
+                        }
+                        match item_head.ty {
+                            TarsType::ZeroTag => buf.push(0),
+                            TarsType::Byte => {
+                                buf.push(self.cursor.read_i8().map_err(codec_eof)? as u8)
+                            }
+                            TarsType::Short => {
+                                let v = self.cursor.read_i16::<BigEndian>().map_err(codec_eof)?;
+                                let b = u8::try_from(v).map_err(|_| {
+                                    TarsError::Codec(format!(
+                                        "uint8 list element out of range: {}",
+                                        v
+                                    ))
+                                })?;
+                                buf.push(b);
+                            }
+                            _ => {
+                                return Err(TarsError::Codec(format!(
+                                    "invalid byte array element: {:?}",
+                                    item_head.ty
+                                )))
+                            }
+                        }
+                    }
+                    Ok(Bytes::from(buf))
+                }
+                _ => Err(TarsError::Codec(format!(
+                    "type mismatch for bytes: {:?}",
+                    head.ty
+                ))),
+            },
+        }
+    }
+
+    /// Read bytes value into an owned [`Bytes`] buffer.
+    pub fn read_bytes_owned(&mut self, tag: u8, require: bool) -> Result<Bytes> {
+        Ok(Bytes::from(self.read_bytes(tag, require)?))
     }
 
     /// Read a map size and prepare for reading key-value pairs

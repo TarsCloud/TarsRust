@@ -35,7 +35,7 @@ mod roundtrip {
 
         let mut req = RequestPacket::new();
         req.s_func_name = "hello".to_string();
-        req.s_buffer = buf.to_bytes();
+        req.s_buffer = buf.into_bytes();
         let pkg = req.encode().unwrap();
 
         let mut ctx = Context::new();
@@ -102,7 +102,7 @@ mod roundtrip {
 
         let mut req = RequestPacket::new();
         req.s_func_name = "draw".to_string();
-        req.s_buffer = buf.to_bytes();
+        req.s_buffer = buf.into_bytes();
         let pkg = req.encode().unwrap();
 
         let mut ctx = Context::new();
@@ -136,7 +136,7 @@ mod roundtrip {
 
         let mut req = RequestPacket::new();
         req.s_func_name = "count".to_string();
-        req.s_buffer = buf.to_bytes();
+        req.s_buffer = buf.into_bytes();
         let pkg = req.encode().unwrap();
 
         let mut ctx = Context::new();
