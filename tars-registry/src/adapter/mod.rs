@@ -3,12 +3,17 @@
 //! `AdapterProxy` manages a connection to a single service endpoint, aligned with
 //! `TarsGo/tars/adapter.go` and `tars/endpointmanager.go:281-355`.
 
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{
+    AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering,
+};
+use std::sync::{Arc, OnceLock, Weak};
+use std::task::{Context as TaskContext, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::oneshot;
 use tracing::{debug, info};
 
@@ -21,12 +26,606 @@ use tars_transport::transport::{ClientProtocol, TarsClient, TarsClientConfig};
 /// Push callback function type
 pub type PushCallback = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 
-/// Pending response slot tracking whether the request was actually enqueued onto a `TarsClient`
-/// so timeout/cancellation cleanup decrements `invoke_num` on the exact client that sent it.
+/// Slots per lazily allocated chunk (256 slots).
+const SLOT_CHUNK_BITS: u32 = 8;
+const SLOT_CHUNK_SIZE: usize = 1 << SLOT_CHUNK_BITS; // 256
+const SLOT_CHUNK_MASK: usize = SLOT_CHUNK_SIZE - 1;
+/// Maximum chunks (64 * 256 = 16,384 concurrent in-flight slots per adapter).
+const SLOT_MAX_CHUNKS: usize = 64;
+const SLOT_INDEX_BITS: u32 = 14; // 2^14 = 16,384
+const SLOT_INDEX_MASK: u32 = (1 << SLOT_INDEX_BITS) - 1; // 0x3FFF
+/// 17-bit generation counter in bits 14..31 (`1..=0x1FFFF`, strictly positive `i32`, never 0).
+const SLOT_GEN_MASK: u32 = 0x1_FFFF;
+
+#[inline(always)]
+fn encode_slot_id(slot_idx: u16, gen: u32) -> i32 {
+    debug_assert!(gen >= 1 && gen <= SLOT_GEN_MASK);
+    debug_assert!((slot_idx as u32) <= SLOT_INDEX_MASK);
+    ((gen << SLOT_INDEX_BITS) | (slot_idx as u32)) as i32
+}
+
+#[inline(always)]
+fn decode_slot_id(req_id: i32) -> Option<(usize, u32)> {
+    if req_id <= 0 {
+        return None;
+    }
+    let raw = req_id as u32;
+    let gen = raw >> SLOT_INDEX_BITS;
+    if gen == 0 {
+        return None;
+    }
+    let idx = (raw & SLOT_INDEX_MASK) as usize;
+    Some((idx, gen))
+}
+
+/// Result delivered into a pre-allocated response slot.
+enum SlotResult {
+    Response(ResponsePacket),
+    Disconnected,
+}
+
+/// Per-slot mutable correlation state (protected by per-slot `parking_lot::Mutex`).
+struct SlotInner {
+    /// Active generation (`0` = idle/free, `1..=SLOT_GEN_MASK` = in-flight).
+    gen: u32,
+    /// Last issued generation for ABA protection across slot reuse.
+    next_gen: u32,
+    /// Completed response or disconnect notification.
+    result: Option<SlotResult>,
+    /// Reusable task waker waiting on this slot.
+    waker: Option<Waker>,
+    /// Owning `TarsClient` recorded once the request has been enqueued onto transport.
+    sent_client: Option<Arc<TarsClient>>,
+    /// Identifier of `sent_client` for targeted `on_disconnect` / `_reconnect_` accounting.
+    sent_client_id: Option<u64>,
+}
+
+/// Cache-line-aligned slot to prevent false sharing between concurrent RPC waiters.
+#[repr(align(64))]
+struct ResponseSlot {
+    inner: Mutex<SlotInner>,
+}
+
+impl ResponseSlot {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(SlotInner {
+                gen: 0,
+                next_gen: 0,
+                result: None,
+                waker: None,
+                sent_client: None,
+                sent_client_id: None,
+            }),
+        }
+    }
+}
+
+/// Fallback pending response entry used only for legacy `register_response(custom_id)` callers
+/// or when all 16,384 pre-allocated slots are simultaneously occupied.
 struct PendingResponse {
     tx: oneshot::Sender<ResponsePacket>,
     sent_client: Option<Arc<TarsClient>>,
     sent_client_id: Option<u64>,
+}
+
+/// Generational, chunked, zero-alloc-on-hot-path RPC response correlation table.
+///
+/// Replaces per-RPC `DashMap` hashing + `tokio::sync::oneshot::channel` heap allocation with
+/// O(1) indexed lookup (`req_id = (gen << 14) | slot_idx`), ABA-safe generation validation,
+/// reusable per-slot `Waker`, and cancel-safe `Drop` cleanup.
+struct ResponseSlotTable {
+    chunks: [OnceLock<Box<[ResponseSlot; SLOT_CHUNK_SIZE]>>; SLOT_MAX_CHUNKS],
+    allocated_chunks: AtomicUsize,
+    free_pool: Mutex<Vec<u16>>,
+    /// Number of currently uncompleted in-flight slot responses.
+    pending_slots: AtomicUsize,
+    /// Fallback map for legacy `register_response(id)` and >16,384 overflow.
+    overflow: DashMap<i32, PendingResponse>,
+    /// Exact count of entries in `overflow` so hot paths skip `DashMap` completely when 0.
+    overflow_count: AtomicUsize,
+    /// Sequence generator for overflow IDs in `1..=SLOT_INDEX_MASK` (`gen == 0`, no slot collision).
+    overflow_seq: AtomicI32,
+}
+
+impl ResponseSlotTable {
+    fn new() -> Self {
+        Self {
+            chunks: [const { OnceLock::new() }; SLOT_MAX_CHUNKS],
+            allocated_chunks: AtomicUsize::new(0),
+            free_pool: Mutex::new(Vec::new()),
+            pending_slots: AtomicUsize::new(0),
+            overflow: DashMap::new(),
+            overflow_count: AtomicUsize::new(0),
+            overflow_seq: AtomicI32::new(1),
+        }
+    }
+
+    #[inline(always)]
+    fn get_slot(&self, idx: usize) -> Option<&ResponseSlot> {
+        let chunk_idx = idx >> SLOT_CHUNK_BITS;
+        if chunk_idx >= SLOT_MAX_CHUNKS {
+            return None;
+        }
+        let chunk = self.chunks[chunk_idx].get()?;
+        Some(&chunk[idx & SLOT_CHUNK_MASK])
+    }
+
+    /// Pop a free slot index, lazily allocating a new 256-slot chunk on heap if needed.
+    fn pop_free_slot(&self) -> Option<u16> {
+        let mut free = self.free_pool.lock();
+        if let Some(idx) = free.pop() {
+            return Some(idx);
+        }
+        let chunk_idx = self.allocated_chunks.load(Ordering::Relaxed);
+        if chunk_idx >= SLOT_MAX_CHUNKS {
+            return None;
+        }
+        let chunk_vec: Vec<ResponseSlot> =
+            (0..SLOT_CHUNK_SIZE).map(|_| ResponseSlot::new()).collect();
+        let boxed: Box<[ResponseSlot; SLOT_CHUNK_SIZE]> = chunk_vec
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("slot chunk size mismatch");
+        let _ = self.chunks[chunk_idx].set(boxed);
+        self.allocated_chunks
+            .store(chunk_idx + 1, Ordering::Release);
+        let base = chunk_idx * SLOT_CHUNK_SIZE;
+        free.reserve(SLOT_CHUNK_SIZE - 1);
+        for i in (1..SLOT_CHUNK_SIZE).rev() {
+            free.push((base + i) as u16);
+        }
+        Some(base as u16)
+    }
+
+    #[inline]
+    fn release_slot(&self, slot_idx: u16) {
+        self.free_pool.lock().push(slot_idx);
+    }
+
+    /// Acquire a generational response slot (or overflow waiter if all 16,384 slots are busy).
+    fn acquire(self: &Arc<Self>) -> ResponseWaiter {
+        if let Some(slot_idx) = self.pop_free_slot() {
+            let slot = self
+                .get_slot(slot_idx as usize)
+                .expect("allocated slot chunk must exist");
+            let gen = {
+                let mut inner = slot.inner.lock();
+                let next_gen = if inner.next_gen == 0 || inner.next_gen >= SLOT_GEN_MASK {
+                    1
+                } else {
+                    inner.next_gen + 1
+                };
+                inner.next_gen = next_gen;
+                inner.gen = next_gen;
+                inner.result = None;
+                inner.waker = None;
+                inner.sent_client = None;
+                inner.sent_client_id = None;
+                next_gen
+            };
+            self.pending_slots.fetch_add(1, Ordering::Relaxed);
+            let req_id = encode_slot_id(slot_idx, gen);
+            return ResponseWaiter {
+                inner: WaiterInner::Slot {
+                    table: Arc::clone(self),
+                    slot_idx,
+                    gen,
+                    req_id,
+                    released: false,
+                },
+            };
+        }
+
+        // Overflow fallback when all 16,384 slots are simultaneously in flight
+        let req_id = self.next_overflow_id();
+        let rx = self.register_legacy(req_id);
+        ResponseWaiter {
+            inner: WaiterInner::Overflow {
+                table: Arc::clone(self),
+                req_id,
+                rx,
+                released: false,
+            },
+        }
+    }
+
+    fn next_overflow_id(&self) -> i32 {
+        for _ in 0..SLOT_INDEX_MASK {
+            let cur = self.overflow_seq.fetch_add(1, Ordering::Relaxed);
+            let id = ((cur.wrapping_sub(1) as u32) % SLOT_INDEX_MASK + 1) as i32;
+            if !self.overflow.contains_key(&id) {
+                return id;
+            }
+        }
+        tars_util::gen_request_id()
+    }
+
+    /// Legacy explicit-ID registration backed by `overflow` `DashMap`.
+    fn register_legacy(&self, req_id: i32) -> oneshot::Receiver<ResponsePacket> {
+        let (tx, rx) = oneshot::channel();
+        let prev = self.overflow.insert(
+            req_id,
+            PendingResponse {
+                tx,
+                sent_client: None,
+                sent_client_id: None,
+            },
+        );
+        if prev.is_none() {
+            self.overflow_count.fetch_add(1, Ordering::Release);
+        }
+        rx
+    }
+
+    /// Record the owning `TarsClient` after `send_packet` succeeds.
+    #[inline]
+    fn mark_sent(&self, req_id: i32, client: Arc<TarsClient>, client_id: u64) {
+        if let Some((idx, gen)) = decode_slot_id(req_id) {
+            if let Some(slot) = self.get_slot(idx) {
+                let mut wake: Option<Waker> = None;
+                {
+                    let mut inner = slot.inner.lock();
+                    if inner.gen == gen {
+                        if inner.result.is_none() {
+                            if client.is_closed() {
+                                inner.result = Some(SlotResult::Disconnected);
+                                self.pending_slots.fetch_sub(1, Ordering::Relaxed);
+                                wake = inner.waker.take();
+                            } else {
+                                inner.sent_client = Some(client);
+                                inner.sent_client_id = Some(client_id);
+                            }
+                        }
+                        drop(inner);
+                        if let Some(w) = wake {
+                            w.wake();
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+        if self.overflow_count.load(Ordering::Acquire) > 0 {
+            if let Some(mut entry) = self.overflow.get_mut(&req_id) {
+                entry.sent_client = Some(client);
+                entry.sent_client_id = Some(client_id);
+            }
+        }
+    }
+
+    /// Deliver a decoded response packet to its waiting slot (O(1) array index + ABA check).
+    #[inline]
+    fn complete(&self, resp: ResponsePacket) -> bool {
+        let req_id = resp.i_request_id;
+        if let Some((idx, gen)) = decode_slot_id(req_id) {
+            if let Some(slot) = self.get_slot(idx) {
+                let mut inner = slot.inner.lock();
+                if inner.gen == gen && inner.result.is_none() {
+                    inner.result = Some(SlotResult::Response(resp));
+                    inner.sent_client = None;
+                    inner.sent_client_id = None;
+                    let wake = inner.waker.take();
+                    drop(inner);
+                    self.pending_slots.fetch_sub(1, Ordering::Relaxed);
+                    if let Some(w) = wake {
+                        w.wake();
+                    }
+                    return true;
+                }
+            }
+        }
+        if self.overflow_count.load(Ordering::Acquire) > 0 {
+            if let Some((_, pending)) = self.overflow.remove(&req_id) {
+                self.overflow_count.fetch_sub(1, Ordering::Relaxed);
+                let _ = pending.tx.send(resp);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Legacy unregister by explicit `req_id` (decrements `invoke_num` if still pending).
+    fn unregister(&self, req_id: i32) {
+        if self.overflow_count.load(Ordering::Acquire) > 0 {
+            if let Some((_, pending)) = self.overflow.remove(&req_id) {
+                self.overflow_count.fetch_sub(1, Ordering::Relaxed);
+                if let Some(sent_client) = pending.sent_client {
+                    sent_client.dec_invoke_num();
+                }
+                return;
+            }
+        }
+        // Also safely cancel a slot waiter without releasing the slot index (owner `ResponseWaiter`
+        // still returns the slot index on drop/poll).
+        if let Some((idx, gen)) = decode_slot_id(req_id) {
+            if let Some(slot) = self.get_slot(idx) {
+                let mut dec_client = None;
+                let mut wake = None;
+                {
+                    let mut inner = slot.inner.lock();
+                    if inner.gen == gen && inner.result.is_none() {
+                        inner.result = Some(SlotResult::Disconnected);
+                        dec_client = inner.sent_client.take();
+                        inner.sent_client_id = None;
+                        wake = inner.waker.take();
+                        self.pending_slots.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                if let Some(c) = dec_client {
+                    c.dec_invoke_num();
+                }
+                if let Some(w) = wake {
+                    w.wake();
+                }
+            }
+        }
+    }
+
+    /// Total number of currently pending (uncompleted) responses across slots and overflow.
+    #[inline]
+    fn pending_len(&self) -> usize {
+        self.pending_slots.load(Ordering::Relaxed) + self.overflow_count.load(Ordering::Relaxed)
+    }
+
+    /// Count how many uncompleted responses are waiting on `client_id` (cold path: `_reconnect_`/push).
+    fn pending_for_client(&self, client_id: u64) -> i32 {
+        let mut count = 0i32;
+        if self.pending_slots.load(Ordering::Acquire) > 0 {
+            let chunks = self.allocated_chunks.load(Ordering::Acquire);
+            for ci in 0..chunks {
+                if let Some(chunk) = self.chunks[ci].get() {
+                    for slot in chunk.iter() {
+                        let inner = slot.inner.lock();
+                        if inner.gen != 0
+                            && inner.result.is_none()
+                            && inner.sent_client_id == Some(client_id)
+                        {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if self.overflow_count.load(Ordering::Acquire) > 0 {
+            count += self
+                .overflow
+                .iter()
+                .filter(|entry| entry.value().sent_client_id == Some(client_id))
+                .count() as i32;
+        }
+        count
+    }
+
+    /// Wake and fail only pending responses that were sent on `client_id`.
+    fn on_disconnect(&self, client_id: u64) {
+        if self.pending_slots.load(Ordering::Acquire) > 0 {
+            let chunks = self.allocated_chunks.load(Ordering::Acquire);
+            for ci in 0..chunks {
+                if let Some(chunk) = self.chunks[ci].get() {
+                    for slot in chunk.iter() {
+                        let wake = {
+                            let mut inner = slot.inner.lock();
+                            if inner.gen != 0
+                                && inner.result.is_none()
+                                && inner.sent_client_id == Some(client_id)
+                            {
+                                inner.result = Some(SlotResult::Disconnected);
+                                inner.sent_client = None;
+                                inner.sent_client_id = None;
+                                self.pending_slots.fetch_sub(1, Ordering::Relaxed);
+                                inner.waker.take()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(w) = wake {
+                            w.wake();
+                        }
+                    }
+                }
+            }
+        }
+        if self.overflow_count.load(Ordering::Acquire) > 0 {
+            let mut removed = 0usize;
+            self.overflow.retain(|_, pending| match pending.sent_client_id {
+                Some(cid) if cid == client_id => {
+                    removed += 1;
+                    false
+                }
+                _ => true,
+            });
+            if removed > 0 {
+                self.overflow_count.fetch_sub(removed, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Wake and clear all pending waiters on adapter close.
+    fn close_all(&self) {
+        if self.pending_slots.load(Ordering::Acquire) > 0 {
+            let chunks = self.allocated_chunks.load(Ordering::Acquire);
+            for ci in 0..chunks {
+                if let Some(chunk) = self.chunks[ci].get() {
+                    for slot in chunk.iter() {
+                        let wake = {
+                            let mut inner = slot.inner.lock();
+                            if inner.gen != 0 && inner.result.is_none() {
+                                inner.result = Some(SlotResult::Disconnected);
+                                inner.sent_client = None;
+                                inner.sent_client_id = None;
+                                self.pending_slots.fetch_sub(1, Ordering::Relaxed);
+                                inner.waker.take()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(w) = wake {
+                            w.wake();
+                        }
+                    }
+                }
+            }
+        }
+        if self.overflow_count.load(Ordering::Acquire) > 0 {
+            self.overflow.clear();
+            self.overflow_count.store(0, Ordering::Release);
+        }
+    }
+}
+
+enum WaiterInner {
+    Slot {
+        table: Arc<ResponseSlotTable>,
+        slot_idx: u16,
+        gen: u32,
+        req_id: i32,
+        released: bool,
+    },
+    Overflow {
+        table: Arc<ResponseSlotTable>,
+        req_id: i32,
+        rx: oneshot::Receiver<ResponsePacket>,
+        released: bool,
+    },
+}
+
+/// Zero-alloc (on slot path), cancel-safe future awaiting a single RPC [`ResponsePacket`].
+///
+/// Dropping `ResponseWaiter` before completion (e.g. on timeout or future cancellation)
+/// automatically releases the slot and decrements `invoke_num` on the sending `TarsClient`.
+pub struct ResponseWaiter {
+    inner: WaiterInner,
+}
+
+impl ResponseWaiter {
+    /// Generational request ID assigned to this waiter (embed in `RequestPacket::i_request_id`).
+    #[inline]
+    pub fn request_id(&self) -> i32 {
+        match &self.inner {
+            WaiterInner::Slot { req_id, .. } | WaiterInner::Overflow { req_id, .. } => *req_id,
+        }
+    }
+}
+
+impl Future for ResponseWaiter {
+    type Output = std::result::Result<ResponsePacket, ()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match &mut this.inner {
+            WaiterInner::Slot {
+                table,
+                slot_idx,
+                gen,
+                released,
+                ..
+            } => {
+                if *released {
+                    return Poll::Ready(Err(()));
+                }
+                let slot = table
+                    .get_slot(*slot_idx as usize)
+                    .expect("active slot chunk must exist");
+                let mut inner = slot.inner.lock();
+                if inner.gen != *gen {
+                    drop(inner);
+                    *released = true;
+                    return Poll::Ready(Err(()));
+                }
+                if let Some(res) = inner.result.take() {
+                    inner.gen = 0;
+                    inner.waker = None;
+                    inner.sent_client = None;
+                    inner.sent_client_id = None;
+                    drop(inner);
+                    *released = true;
+                    table.release_slot(*slot_idx);
+                    match res {
+                        SlotResult::Response(resp) => Poll::Ready(Ok(resp)),
+                        SlotResult::Disconnected => Poll::Ready(Err(())),
+                    }
+                } else {
+                    match inner.waker {
+                        Some(ref mut w) => {
+                            if !w.will_wake(cx.waker()) {
+                                w.clone_from(cx.waker());
+                            }
+                        }
+                        None => inner.waker = Some(cx.waker().clone()),
+                    }
+                    Poll::Pending
+                }
+            }
+            WaiterInner::Overflow {
+                rx, released, ..
+            } => {
+                if *released {
+                    return Poll::Ready(Err(()));
+                }
+                match Pin::new(rx).poll(cx) {
+                    Poll::Ready(Ok(resp)) => {
+                        *released = true;
+                        Poll::Ready(Ok(resp))
+                    }
+                    Poll::Ready(Err(_)) => {
+                        *released = true;
+                        Poll::Ready(Err(()))
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ResponseWaiter {
+    fn drop(&mut self) {
+        match &mut self.inner {
+            WaiterInner::Slot {
+                table,
+                slot_idx,
+                gen,
+                released,
+                ..
+            } => {
+                if !*released {
+                    *released = true;
+                    let mut was_pending = false;
+                    let mut dec_client = None;
+                    if let Some(slot) = table.get_slot(*slot_idx as usize) {
+                        let mut inner = slot.inner.lock();
+                        if inner.gen == *gen {
+                            inner.gen = 0;
+                            was_pending = inner.result.take().is_none();
+                            inner.waker = None;
+                            dec_client = inner.sent_client.take();
+                            inner.sent_client_id = None;
+                        }
+                    }
+                    if was_pending {
+                        table.pending_slots.fetch_sub(1, Ordering::Relaxed);
+                        if let Some(c) = dec_client {
+                            c.dec_invoke_num();
+                        }
+                    }
+                    table.release_slot(*slot_idx);
+                }
+            }
+            WaiterInner::Overflow {
+                table,
+                req_id,
+                released,
+                ..
+            } => {
+                if !*released {
+                    *released = true;
+                    table.unregister(*req_id);
+                }
+            }
+        }
+    }
 }
 
 /// Shared state between `AdapterProxy` and its active `AdapterProtocolHandler`.
@@ -37,7 +636,9 @@ struct AdapterShared {
     client: Arc<RwLock<(u64, Arc<TarsClient>)>>,
     active_client_id: Arc<AtomicU64>,
     protocol: Arc<RwLock<Arc<dyn Protocol>>>,
-    responses: Arc<DashMap<i32, PendingResponse>>,
+    /// False when using default `TarsProtocol` directly (bypasses `protocol` RwLock + vtable).
+    custom_protocol: Arc<AtomicBool>,
+    responses: Arc<ResponseSlotTable>,
     push_callback: Arc<RwLock<Option<PushCallback>>>,
     closed: Arc<AtomicBool>,
 }
@@ -50,15 +651,13 @@ impl AdapterShared {
             responses: Arc::clone(&self.responses),
             push_callback: Arc::clone(&self.push_callback),
             protocol: Arc::clone(&self.protocol),
+            custom_protocol: Arc::clone(&self.custom_protocol),
         })
     }
 
     /// Count how many in-flight responses are currently waiting on `client_id`.
     fn pending_for_client(&self, client_id: u64) -> i32 {
-        self.responses
-            .iter()
-            .filter(|entry| entry.value().sent_client_id == Some(client_id))
-            .count() as i32
+        self.responses.pending_for_client(client_id)
     }
 
     /// Atomically swap the underlying `TarsClient` with a fresh connection and spawn
@@ -139,12 +738,15 @@ pub struct AdapterProxy {
     last_keep_alive_time: AtomicI64,
     /// Status: true = active
     status: AtomicBool,
+    /// Monotonic epoch base & initial Unix seconds for low-overhead `now_secs()`
+    epoch: Instant,
+    epoch_unix_secs: i64,
 }
 
 impl AdapterProxy {
-    /// Create a new AdapterProxy with default `TarsProtocol`
+    /// Create a new AdapterProxy with default `TarsProtocol` (enables lock-free fast path).
     pub fn new(endpoint: Endpoint, config: TarsClientConfig) -> Arc<Self> {
-        Self::with_protocol(endpoint, config, Arc::new(TarsProtocol::new()))
+        Self::new_inner(endpoint, config, Arc::new(TarsProtocol::new()), false)
     }
 
     /// Create a new AdapterProxy with a custom [`Protocol`] hook (pack/unpack/parse_package)
@@ -153,12 +755,22 @@ impl AdapterProxy {
         config: TarsClientConfig,
         protocol: Arc<dyn Protocol>,
     ) -> Arc<Self> {
+        Self::new_inner(endpoint, config, protocol, true)
+    }
+
+    fn new_inner(
+        endpoint: Endpoint,
+        config: TarsClientConfig,
+        protocol: Arc<dyn Protocol>,
+        is_custom_protocol: bool,
+    ) -> Arc<Self> {
         let address = endpoint.address();
-        let responses = Arc::new(DashMap::new());
+        let responses = Arc::new(ResponseSlotTable::new());
         let push_callback: Arc<RwLock<Option<PushCallback>>> = Arc::new(RwLock::new(None));
         let closed = Arc::new(AtomicBool::new(false));
         let active_client_id = Arc::new(AtomicU64::new(1));
         let protocol_lock: Arc<RwLock<Arc<dyn Protocol>>> = Arc::new(RwLock::new(protocol));
+        let custom_protocol = Arc::new(AtomicBool::new(is_custom_protocol));
 
         let shared = Arc::new_cyclic(|weak_shared: &Weak<AdapterShared>| {
             let initial_handler = Arc::new(AdapterProtocolHandler {
@@ -167,6 +779,7 @@ impl AdapterProxy {
                 responses: Arc::clone(&responses),
                 push_callback: Arc::clone(&push_callback),
                 protocol: Arc::clone(&protocol_lock),
+                custom_protocol: Arc::clone(&custom_protocol),
             });
             let initial_client = TarsClient::new(&address, initial_handler, config.clone());
             AdapterShared {
@@ -175,6 +788,7 @@ impl AdapterProxy {
                 client: Arc::new(RwLock::new((1, initial_client))),
                 active_client_id: Arc::clone(&active_client_id),
                 protocol: Arc::clone(&protocol_lock),
+                custom_protocol: Arc::clone(&custom_protocol),
                 responses: Arc::clone(&responses),
                 push_callback: Arc::clone(&push_callback),
                 closed: Arc::clone(&closed),
@@ -182,6 +796,7 @@ impl AdapterProxy {
         });
 
         let now = now_secs();
+        let epoch = Instant::now();
         Arc::new_cyclic(|weak_self| Self {
             endpoint,
             shared,
@@ -200,12 +815,20 @@ impl AdapterProxy {
             last_check_time: AtomicI64::new(now),
             last_keep_alive_time: AtomicI64::new(0),
             status: AtomicBool::new(true),
+            epoch,
+            epoch_unix_secs: now,
         })
+    }
+
+    #[inline]
+    fn fast_now_secs(&self) -> i64 {
+        self.epoch_unix_secs + self.epoch.elapsed().as_secs() as i64
     }
 
     /// Replace the protocol hook used to pack requests and unpack responses.
     pub fn set_protocol(&self, protocol: Arc<dyn Protocol>) {
         *self.shared.protocol.write() = protocol;
+        self.shared.custom_protocol.store(true, Ordering::Release);
     }
 
     /// Set servant name used in `tars_ping` keep-alive requests.
@@ -344,7 +967,13 @@ impl AdapterProxy {
 
     /// Get number of pending in-flight response waiters
     pub fn pending_responses(&self) -> usize {
-        self.shared.responses.len()
+        self.shared.responses.pending_len()
+    }
+
+    /// Acquire a generational, zero-alloc [`ResponseWaiter`] slot and its unique `i32` request ID.
+    #[inline]
+    pub fn acquire_response_waiter(&self) -> ResponseWaiter {
+        self.shared.responses.acquire()
     }
 
     /// Decrement in-flight invoke count on the active `TarsClient` (for timeout/cancellation cleanup).
@@ -356,7 +985,9 @@ impl AdapterProxy {
     pub async fn send(&self, req: &RequestPacket) -> Result<()> {
         self.send_count.fetch_add(1, Ordering::Relaxed);
 
-        let data = {
+        let data = if !self.shared.custom_protocol.load(Ordering::Acquire) {
+            req.encode_packet()?
+        } else {
             let proto = self.shared.protocol.read();
             proto.request_pack_packet(req)?
         };
@@ -373,11 +1004,10 @@ impl AdapterProxy {
         client.send_packet(data).await?;
 
         // Mark pending response as sent on this exact client so timeout/cancellation
-        // cleanup in `unregister_response` and `on_disconnect` act on the exact owning client.
-        if let Some(mut entry) = self.shared.responses.get_mut(&req.i_request_id) {
-            entry.sent_client = Some(client);
-            entry.sent_client_id = Some(client_id);
-        }
+        // cleanup and `on_disconnect` act on the exact owning client.
+        self.shared
+            .responses
+            .mark_sent(req.i_request_id, client, client_id);
 
         Ok(())
     }
@@ -387,7 +1017,9 @@ impl AdapterProxy {
     pub async fn send_take_body(&self, req: &mut RequestPacket) -> Result<()> {
         self.send_count.fetch_add(1, Ordering::Relaxed);
 
-        let data = {
+        let data = if !self.shared.custom_protocol.load(Ordering::Acquire) {
+            req.encode_take_body()?
+        } else {
             let proto = self.shared.protocol.read();
             proto.request_pack_take_body(req)?
         };
@@ -403,10 +1035,9 @@ impl AdapterProxy {
 
         client.send_packet(data).await?;
 
-        if let Some(mut entry) = self.shared.responses.get_mut(&req.i_request_id) {
-            entry.sent_client = Some(client);
-            entry.sent_client_id = Some(client_id);
-        }
+        self.shared
+            .responses
+            .mark_sent(req.i_request_id, client, client_id);
 
         Ok(())
     }
@@ -414,7 +1045,9 @@ impl AdapterProxy {
     /// Send a one-way request explicitly (no response expected).
     pub async fn send_oneway(&self, req: &RequestPacket) -> Result<()> {
         self.send_count.fetch_add(1, Ordering::Relaxed);
-        let data = {
+        let data = if !self.shared.custom_protocol.load(Ordering::Acquire) {
+            req.encode_packet()?
+        } else {
             let proto = self.shared.protocol.read();
             proto.request_pack_packet(req)?
         };
@@ -422,18 +1055,9 @@ impl AdapterProxy {
         client.send_oneway_packet(data).await
     }
 
-    /// Register response channel
+    /// Register response channel (legacy API using explicit `request_id`).
     pub fn register_response(&self, request_id: i32) -> oneshot::Receiver<ResponsePacket> {
-        let (tx, rx) = oneshot::channel();
-        self.shared.responses.insert(
-            request_id,
-            PendingResponse {
-                tx,
-                sent_client: None,
-                sent_client_id: None,
-            },
-        );
-        rx
+        self.shared.responses.register_legacy(request_id)
     }
 
     /// Unregister response channel.
@@ -441,11 +1065,7 @@ impl AdapterProxy {
     /// If the response had not yet arrived after a successful `send()` (e.g., timeout or future
     /// cancellation), automatically calls `dec_invoke_num()` on the client that sent the request.
     pub fn unregister_response(&self, request_id: i32) {
-        if let Some((_, pending)) = self.shared.responses.remove(&request_id) {
-            if let Some(sent_client) = pending.sent_client {
-                sent_client.dec_invoke_num();
-            }
-        }
+        self.shared.responses.unregister(request_id);
     }
 
     /// Handle received response (also processes `_reconnect_` swaps and non-blocking push callbacks)
@@ -453,12 +1073,20 @@ impl AdapterProxy {
         dispatch_response(&self.shared, response, None);
     }
 
-    /// Record success
+    /// Record success (avoids dirtying shared cache lines when timestamps/status are unchanged).
+    #[inline]
     pub fn success_add(&self) {
-        self.last_success_time.store(now_secs(), Ordering::Relaxed);
+        let now = self.fast_now_secs();
+        if self.last_success_time.load(Ordering::Relaxed) != now {
+            self.last_success_time.store(now, Ordering::Relaxed);
+        }
         self.success_count.fetch_add(1, Ordering::Relaxed);
-        self.last_fail_count.store(0, Ordering::Relaxed);
-        self.status.store(true, Ordering::Release);
+        if self.last_fail_count.load(Ordering::Relaxed) != 0 {
+            self.last_fail_count.store(0, Ordering::Relaxed);
+        }
+        if !self.status.load(Ordering::Relaxed) {
+            self.status.store(true, Ordering::Release);
+        }
     }
 
     /// Record failure
@@ -575,7 +1203,7 @@ impl AdapterProxy {
     pub fn close(&self) {
         self.shared.closed.store(true, Ordering::Release);
         self.client().close();
-        self.shared.responses.clear();
+        self.shared.responses.close_all();
     }
 }
 
@@ -619,10 +1247,9 @@ fn dispatch_response(
         return;
     }
 
-    if let Some((_, pending)) = shared.responses.remove(&response.i_request_id) {
-        let _ = pending.tx.send(response);
-    } else {
-        debug!("No handler for request {}", response.i_request_id);
+    let req_id = response.i_request_id;
+    if !shared.responses.complete(response) {
+        debug!("No handler for request {}", req_id);
     }
 }
 
@@ -641,16 +1268,30 @@ fn now_secs() -> i64 {
 struct AdapterProtocolHandler {
     shared: Weak<AdapterShared>,
     client_id: u64,
-    responses: Arc<DashMap<i32, PendingResponse>>,
+    responses: Arc<ResponseSlotTable>,
     push_callback: Arc<RwLock<Option<PushCallback>>>,
     protocol: Arc<RwLock<Arc<dyn Protocol>>>,
+    custom_protocol: Arc<AtomicBool>,
 }
 
 impl AdapterProtocolHandler {
+    #[inline]
     fn dispatch_decoded(&self, resp: ResponsePacket) {
+        // Hot path: normal non-zero request IDs bypass `Weak::upgrade()` completely.
+        if resp.i_request_id != 0 {
+            if resp.c_packet_type == consts::TARS_ONEWAY {
+                return;
+            }
+            let req_id = resp.i_request_id;
+            if !self.responses.complete(resp) {
+                debug!("No handler for request {}", req_id);
+            }
+            return;
+        }
+
         if let Some(shared) = self.shared.upgrade() {
             dispatch_response(&shared, resp, Some(self.client_id));
-        } else if resp.i_request_id == 0 && resp.s_result_desc != consts::RECONNECT_MSG {
+        } else if resp.s_result_desc != consts::RECONNECT_MSG {
             if let Some(cb) = self.push_callback.read().clone() {
                 let buf = resp.s_buffer.to_vec();
                 if tokio::runtime::Handle::try_current().is_ok() {
@@ -659,49 +1300,68 @@ impl AdapterProtocolHandler {
                     cb(buf);
                 }
             }
-        } else if resp.c_packet_type != consts::TARS_ONEWAY {
-            if let Some((_, pending)) = self.responses.remove(&resp.i_request_id) {
-                let _ = pending.tx.send(resp);
-            }
         }
     }
 }
 
 impl ClientProtocol for AdapterProtocolHandler {
+    #[inline]
     fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
-        self.protocol.read().parse_package(buff)
+        if !self.custom_protocol.load(Ordering::Acquire) {
+            tars_core::codec::parse_package(buff)
+        } else {
+            self.protocol.read().parse_package(buff)
+        }
     }
 
     fn recv(&self, pkg: Vec<u8>) {
-        let resp = match self.protocol.read().response_unpack(&pkg) {
-            Ok(r) => r,
-            Err(e) => {
-                debug!("Failed to decode response: {}", e);
-                return;
+        let resp = if !self.custom_protocol.load(Ordering::Acquire) {
+            match ResponsePacket::decode_framed(&pkg) {
+                Ok(r) => r,
+                Err(e) => {
+                    debug!("Failed to decode response: {}", e);
+                    return;
+                }
+            }
+        } else {
+            match self.protocol.read().response_unpack(&pkg) {
+                Ok(r) => r,
+                Err(e) => {
+                    debug!("Failed to decode response: {}", e);
+                    return;
+                }
             }
         };
         self.dispatch_decoded(resp);
     }
 
+    #[inline]
     fn recv_bytes(&self, pkg: bytes::Bytes) {
-        let resp = match self.protocol.read().response_unpack_bytes(pkg) {
-            Ok(r) => r,
-            Err(e) => {
-                debug!("Failed to decode response: {}", e);
-                return;
+        let resp = if !self.custom_protocol.load(Ordering::Acquire) {
+            match ResponsePacket::decode_framed_bytes(pkg) {
+                Ok(r) => r,
+                Err(e) => {
+                    debug!("Failed to decode response: {}", e);
+                    return;
+                }
+            }
+        } else {
+            match self.protocol.read().response_unpack_bytes(pkg) {
+                Ok(r) => r,
+                Err(e) => {
+                    debug!("Failed to decode response: {}", e);
+                    return;
+                }
             }
         };
         self.dispatch_decoded(resp);
     }
 
     fn on_disconnect(&self) {
-        // Only clear pending responses that were actually sent on this disconnecting client,
+        // Only fail pending responses that were actually sent on this disconnecting client,
         // so a new client failing to dial during `_reconnect_` never cancels requests still
         // draining on the old client (and an old client closing never cancels new requests).
-        self.responses.retain(|_, pending| match pending.sent_client_id {
-            Some(cid) => cid != self.client_id,
-            None => true,
-        });
+        self.responses.on_disconnect(self.client_id);
     }
 }
 
@@ -1010,5 +1670,108 @@ mod tests {
 
         adapter.close();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn test_slot_table_aba_safety_and_reuse() {
+        let table = Arc::new(ResponseSlotTable::new());
+
+        let w1 = table.acquire();
+        let id1 = w1.request_id();
+        assert!(id1 > 0);
+        let (idx1, gen1) = decode_slot_id(id1).unwrap();
+        assert_eq!(idx1, 0);
+        assert_eq!(gen1, 1);
+        assert_eq!(table.pending_len(), 1);
+
+        // Complete w1 and await it -> slot 0 returns to freelist
+        let resp1 = ResponsePacket::success(id1, bytes::Bytes::from_static(b"first"));
+        assert!(table.complete(resp1));
+        assert_eq!(table.pending_len(), 0);
+        let got1 = w1.await.unwrap();
+        assert_eq!(got1.s_buffer, bytes::Bytes::from_static(b"first"));
+
+        // Re-acquire reuses slot 0 with bumped generation (gen == 2)
+        let w2 = table.acquire();
+        let id2 = w2.request_id();
+        let (idx2, gen2) = decode_slot_id(id2).unwrap();
+        assert_eq!(idx2, 0);
+        assert_eq!(gen2, 2);
+        assert_ne!(id1, id2);
+
+        // Stale response carrying old generation id1 MUST be rejected (ABA safety)
+        let stale = ResponsePacket::success(id1, bytes::Bytes::from_static(b"stale"));
+        assert!(!table.complete(stale));
+        assert_eq!(table.pending_len(), 1);
+
+        // Current generation id2 succeeds
+        let resp2 = ResponsePacket::success(id2, bytes::Bytes::from_static(b"second"));
+        assert!(table.complete(resp2));
+        let got2 = w2.await.unwrap();
+        assert_eq!(got2.s_buffer, bytes::Bytes::from_static(b"second"));
+        assert_eq!(table.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_slot_table_lazy_chunk_expansion() {
+        let table = Arc::new(ResponseSlotTable::new());
+        let mut waiters = Vec::with_capacity(400);
+        for _ in 0..400 {
+            waiters.push(table.acquire());
+        }
+        assert_eq!(table.allocated_chunks.load(Ordering::Acquire), 2);
+        assert_eq!(table.pending_len(), 400);
+
+        for (i, w) in waiters.into_iter().enumerate() {
+            let id = w.request_id();
+            let payload = format!("msg-{}", i);
+            assert!(table.complete(ResponsePacket::success(id, bytes::Bytes::from(payload.clone()))));
+            let resp = w.await.unwrap();
+            assert_eq!(resp.s_buffer.as_ref(), payload.as_bytes());
+        }
+        assert_eq!(table.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_slot_waiter_drop_decrements_invoke_num_and_disconnect_wakes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let ep = Endpoint::tcp("127.0.0.1", port);
+        let adapter = AdapterProxy::new(ep, TarsClientConfig::tcp());
+
+        // 1. Cancel/timeout via dropping ResponseWaiter decrements invoke_num
+        let waiter = adapter.acquire_response_waiter();
+        let mut req = RequestPacket::new();
+        req.i_request_id = waiter.request_id();
+        req.s_servant_name = "Test.Svc.Obj".to_string();
+        req.s_func_name = "slow".to_string();
+        adapter.send_take_body(&mut req).await.unwrap();
+        assert_eq!(adapter.client().invoke_count(), 1);
+        assert_eq!(adapter.pending_responses(), 1);
+
+        drop(waiter);
+        assert_eq!(adapter.client().invoke_count(), 0);
+        assert_eq!(adapter.pending_responses(), 0);
+
+        // 2. Disconnect wakes waiting ResponseWaiter with Err(())
+        let waiter2 = adapter.acquire_response_waiter();
+        let mut req2 = RequestPacket::new();
+        req2.i_request_id = waiter2.request_id();
+        req2.s_servant_name = "Test.Svc.Obj".to_string();
+        req2.s_func_name = "slow".to_string();
+        adapter.send_take_body(&mut req2).await.unwrap();
+        adapter.shared.responses.on_disconnect(1);
+        assert!(waiter2.await.is_err());
+        assert_eq!(adapter.pending_responses(), 0);
+
+        adapter.close();
     }
 }

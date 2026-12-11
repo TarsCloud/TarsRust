@@ -7,7 +7,7 @@ pub mod logger;
 pub mod registry;
 pub mod stat;
 
-pub use adapter::{AdapterProxy, PushCallback};
+pub use adapter::{AdapterProxy, PushCallback, ResponseWaiter};
 pub use logger::{
     add_dyeing_user, drain_dyeing_logs, dye_user_manage, flush_logger, format_trace_log,
     get_day_logger, get_dyeing_users, get_hour_logger, get_log_config, get_log_format,

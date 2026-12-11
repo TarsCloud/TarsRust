@@ -5,10 +5,12 @@
 //! and by-value `Context` handles share writebacks (`server_ip`, `server_port`,
 //! `res_status`, `res_context`, etc.).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::ops::Deref;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 
@@ -22,12 +24,89 @@ pub struct ClientHash {
     pub hash_code: u32,
 }
 
-#[inline]
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+/// Per-thread recycling pool for uniquely-owned `Context` state allocations.
+/// Eliminates `Arc<RwLock<CurrentState>>` heap churn on every `Context::new()` + drop.
+const TLS_CTX_POOL_MAX: usize = 32;
+
+thread_local! {
+    static TLS_CTX_POOL: RefCell<Vec<Arc<RwLock<CurrentState>>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Debug)]
+struct SharedState(Option<Arc<RwLock<CurrentState>>>);
+
+impl SharedState {
+    #[inline]
+    fn acquire_default() -> Self {
+        let arc = TLS_CTX_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Arc::new(RwLock::new(CurrentState::default())));
+        Self(Some(arc))
+    }
+
+    #[inline]
+    fn acquire_server(client_ip: Arc<str>, client_port: u16, recv_pkg_ts: i64) -> Self {
+        let mut arc = TLS_CTX_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Arc::new(RwLock::new(CurrentState::default())));
+        if let Some(lock) = Arc::get_mut(&mut arc) {
+            let st = lock.get_mut();
+            st.client_ip = Some(client_ip);
+            st.client_port = Some(client_port);
+            st.recv_pkg_ts = recv_pkg_ts;
+        }
+        Self(Some(arc))
+    }
+
+    #[inline]
+    fn clone_arc(&self) -> Self {
+        Self(Some(Arc::clone(self.as_arc())))
+    }
+
+    #[inline(always)]
+    fn as_arc(&self) -> &Arc<RwLock<CurrentState>> {
+        self.0.as_ref().expect("SharedState initialized until drop")
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> Option<&mut RwLock<CurrentState>> {
+        self.0.as_mut().and_then(Arc::get_mut)
+    }
+
+    #[inline]
+    fn is_shared(&self) -> bool {
+        Arc::strong_count(self.as_arc()) > 1
+    }
+}
+
+impl Deref for SharedState {
+    type Target = RwLock<CurrentState>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.as_arc()
+    }
+}
+
+impl Drop for SharedState {
+    fn drop(&mut self) {
+        if let Some(mut arc) = self.0.take() {
+            if let Some(lock) = Arc::get_mut(&mut arc) {
+                *lock.get_mut() = CurrentState::default();
+                let _ = TLS_CTX_POOL.try_with(|p| {
+                    let mut pool = p.borrow_mut();
+                    if pool.len() < TLS_CTX_POOL_MAX {
+                        pool.push(arc);
+                    }
+                });
+            }
+        }
+    }
 }
 
 #[inline]
@@ -90,12 +169,15 @@ pub struct Context {
     start_time: Instant,
     /// Deadline for the request
     deadline: Option<Instant>,
-    /// Shared mutable current state
-    state: Arc<RwLock<CurrentState>>,
+    /// Shared mutable current state (recycled through thread-local pool on drop)
+    state: SharedState,
     /// Local cache mirroring `state.dyeing_key` for `&str`-returning legacy getter `dyeing_key()`
     dyeing_key_cache: Option<String>,
     /// Local cache mirroring `state.trace_key` for `&str`-returning legacy getter `trace_key()`
     trace_key_cache: Option<String>,
+    /// True when `recv_pkg_ts` was freshly stamped right before inline dispatch (`start_time` == now),
+    /// allowing handlers to skip redundant `SystemTime::now()` / `Instant::now()` calls.
+    fresh_recv_ts: bool,
 }
 
 impl Clone for Context {
@@ -116,9 +198,10 @@ impl Clone for Context {
         Self {
             start_time: self.start_time,
             deadline: self.deadline,
-            state: Arc::clone(&self.state),
+            state: self.state.clone_arc(),
             dyeing_key_cache,
             trace_key_cache,
+            fresh_recv_ts: self.fresh_recv_ts,
         }
     }
 }
@@ -132,16 +215,13 @@ impl Default for Context {
 impl Context {
     /// Create a new context
     pub fn new() -> Self {
-        let state = CurrentState {
-            recv_pkg_ts: now_unix_ms(),
-            ..CurrentState::default()
-        };
         Self {
             start_time: Instant::now(),
             deadline: None,
-            state: Arc::new(RwLock::new(state)),
+            state: SharedState::acquire_default(),
             dyeing_key_cache: None,
             trace_key_cache: None,
+            fresh_recv_ts: false,
         }
     }
 
@@ -154,18 +234,13 @@ impl Context {
         recv_pkg_ts: i64,
         start_time: Instant,
     ) -> Self {
-        let state = CurrentState {
-            client_ip: Some(client_ip),
-            client_port: Some(client_port),
-            recv_pkg_ts,
-            ..CurrentState::default()
-        };
         Self {
             start_time,
             deadline: None,
-            state: Arc::new(RwLock::new(state)),
+            state: SharedState::acquire_server(client_ip, client_port, recv_pkg_ts),
             dyeing_key_cache: None,
             trace_key_cache: None,
+            fresh_recv_ts: true,
         }
     }
 
@@ -182,7 +257,7 @@ impl Context {
         recv_pkg_ts: i64,
         start_time: Instant,
     ) {
-        if let Some(lock) = Arc::get_mut(&mut self.state) {
+        if let Some(lock) = self.state.get_mut() {
             let st = lock.get_mut();
             st.server_ip = None;
             st.server_port = None;
@@ -216,16 +291,58 @@ impl Context {
             self.deadline = None;
             self.dyeing_key_cache = None;
             self.trace_key_cache = None;
+            self.fresh_recv_ts = true;
         } else {
             *self = Self::new_server(Arc::clone(client_ip), client_port, recv_pkg_ts, start_time);
         }
+    }
+
+    /// Monotonic timestamp captured at request/batch start.
+    #[inline]
+    pub fn start_time(&self) -> Instant {
+        self.start_time
+    }
+
+    /// True if `recv_pkg_ts` was freshly stamped for this inline batch so `elapsed_ms == 0`.
+    #[inline]
+    pub fn has_fresh_recv_ts(&self) -> bool {
+        self.fresh_recv_ts
+    }
+
+    /// Explicit deadline set on this `Context` (if any), without calling `Instant::now()`.
+    #[inline]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Execute `f` with a shared read guard to [`CurrentState`] (consolidates multiple client
+    /// metadata reads into a single `RwLock::read()` acquisition).
+    #[inline]
+    pub fn with_state_ref<R>(&self, f: impl FnOnce(&CurrentState) -> R) -> R {
+        let guard = self.state.read();
+        f(&guard)
+    }
+
+    /// Set both server IP and port in a single write lock.
+    #[inline]
+    pub fn set_server_addr(&self, ip: &str, port: u16) {
+        let mut guard = self.state.write();
+        guard.server_ip = Some(ip.to_owned());
+        guard.server_port = Some(port);
+    }
+
+    /// Returns `true` if another cloned `Context` shares the underlying state.
+    /// When `false`, writebacks to a moved-in `Context` cannot be observed externally.
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        self.state.is_shared()
     }
 
     /// Execute `f` with mutable access to [`CurrentState`], bypassing `RwLock` locking
     /// whenever this `Context` is uniquely owned.
     #[inline]
     fn with_state_mut<R>(&mut self, f: impl FnOnce(&mut CurrentState) -> R) -> R {
-        if let Some(lock) = Arc::get_mut(&mut self.state) {
+        if let Some(lock) = self.state.get_mut() {
             f(lock.get_mut())
         } else {
             let mut guard = self.state.write();
@@ -735,6 +852,7 @@ impl Context {
     /// Set receive package timestamp via `&mut self` (lock-free when uniquely owned)
     #[inline]
     pub fn set_recv_pkg_ts_mut(&mut self, ts: i64) {
+        self.fresh_recv_ts = false;
         self.with_state_mut(|s| s.recv_pkg_ts = ts);
     }
 

@@ -239,6 +239,7 @@ impl<D: TarsDispatch + 'static> TarsProtocol<D> {
 
         let mut recv_pkg_ts = ctx.recv_pkg_ts_mut();
         let mut now_ms = 0i64;
+        let fresh = ctx.has_fresh_recv_ts();
         if recv_pkg_ts <= 0 {
             now_ms = now_unix_ms();
             ctx.set_recv_pkg_ts_mut(now_ms);
@@ -248,18 +249,29 @@ impl<D: TarsDispatch + 'static> TarsProtocol<D> {
         // Subtract queueing/scheduling delay from req.i_timeout and apply deadline to Context.
         let mut expired = false;
         if req.i_timeout > 0 {
-            if now_ms == 0 {
-                now_ms = now_unix_ms();
-            }
-            let queue_delay_ms = now_ms.saturating_sub(recv_pkg_ts).max(0);
-            let remaining_ms = (req.i_timeout as i64) - queue_delay_ms;
-            if remaining_ms <= 0 {
-                ctx.set_timeout_at(Instant::now(), Duration::ZERO);
-                expired = true;
+            if fresh && recv_pkg_ts > 0 {
+                // Inline batch path: server.rs just stamped `recv_pkg_ts` and `start_time`
+                // for this TCP read batch, so queue delay is 0ms — skip both clock reads.
+                let dur = Duration::from_millis(req.i_timeout as u64);
+                let batch_now = ctx.start_time();
+                let new_dl = batch_now + dur;
+                if ctx.deadline().map(|d| new_dl < d).unwrap_or(true) {
+                    ctx.set_timeout_at(batch_now, dur);
+                }
             } else {
-                let dur = Duration::from_millis(remaining_ms as u64);
-                if ctx.remaining().map(|r| dur < r).unwrap_or(true) {
-                    ctx.set_timeout_at(Instant::now(), dur);
+                if now_ms == 0 {
+                    now_ms = now_unix_ms();
+                }
+                let queue_delay_ms = now_ms.saturating_sub(recv_pkg_ts).max(0);
+                let remaining_ms = (req.i_timeout as i64) - queue_delay_ms;
+                if remaining_ms <= 0 {
+                    ctx.set_timeout_at(Instant::now(), Duration::ZERO);
+                    expired = true;
+                } else {
+                    let dur = Duration::from_millis(remaining_ms as u64);
+                    if ctx.remaining().map(|r| dur < r).unwrap_or(true) {
+                        ctx.set_timeout_at(Instant::now(), dur);
+                    }
                 }
             }
         } else if ctx.is_expired() {

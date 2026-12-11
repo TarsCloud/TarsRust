@@ -5,6 +5,7 @@
 //! client filter execution, tracing/dyeing propagation, and statistics reporting,
 //! aligned with `TarsGo/tars/servant.go`, `tars/endpointmanager.go`, and `tars/adapter.go`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -14,7 +15,7 @@ use parking_lot::{Mutex, RwLock};
 use tracing::{debug, error, warn};
 
 use tars_core::{consts, Context, Result, TarsError};
-use tars_protocol::protocol::{EndpointF, Protocol, RequestPacket, ResponsePacket, TarsProtocol};
+use tars_protocol::protocol::{EndpointF, Protocol, RequestPacket, ResponsePacket};
 use tars_protocol::Endpoint;
 use tars_registry::adapter::{AdapterProxy, PushCallback};
 use tars_registry::registry::{sort_endpoints_by_crc32, EndpointManager};
@@ -43,12 +44,54 @@ fn gen_request_id() -> i32 {
     }
 }
 
+/// Canonical endpoint key matching TarsGo `ep.Key` (borrows `ep.key` with 0 alloc when set).
+#[inline]
+fn ep_key_cow(ep: &Endpoint) -> Cow<'_, str> {
+    if !ep.key.is_empty() {
+        Cow::Borrowed(ep.key.as_str())
+    } else {
+        Cow::Owned(ep.to_endpoint_string())
+    }
+}
+
 /// Canonical endpoint key matching TarsGo `ep.Key`.
 fn ep_key(ep: &Endpoint) -> String {
-    if !ep.key.is_empty() {
-        ep.key.clone()
-    } else {
-        ep.to_endpoint_string()
+    ep_key_cow(ep).into_owned()
+}
+
+/// Lightweight stack-allocated hash routing hint passed to selectors on the no-filter fast path,
+/// avoiding `Message::new()`'s `Instant::now()` + `SystemTime::now()` overhead.
+#[derive(Clone, Copy)]
+struct RouteHint {
+    is_hash: bool,
+    hash_code: u32,
+    hash_type: HashType,
+}
+
+impl Default for RouteHint {
+    fn default() -> Self {
+        Self {
+            is_hash: false,
+            hash_code: 0,
+            hash_type: HashType::ModHash,
+        }
+    }
+}
+
+impl tars_util::selector::Message for RouteHint {
+    #[inline]
+    fn hash_code(&self) -> u32 {
+        self.hash_code
+    }
+
+    #[inline]
+    fn hash_type(&self) -> HashType {
+        self.hash_type
+    }
+
+    #[inline]
+    fn is_hash(&self) -> bool {
+        self.is_hash
     }
 }
 
@@ -130,34 +173,14 @@ impl FilterSource {
     }
 }
 
-/// RAII guard ensuring `queue_len` and registered `DashMap` response entry are ALWAYS released,
-/// even when the enclosing invoke future is cancelled or dropped mid-await.
-struct InvokeGuard {
-    queue_len: Arc<AtomicI32>,
-    adapter: Option<Arc<AdapterProxy>>,
-    request_id: i32,
-}
+/// Stack RAII guard ensuring `queue_len` is ALWAYS decremented on exit, cancel, or panic.
+/// Response slot cleanup & `dec_invoke_num()` are handled by `ResponseWaiter::drop`.
+struct QueueGuard<'a>(&'a AtomicI32);
 
-impl InvokeGuard {
-    fn new(queue_len: Arc<AtomicI32>, request_id: i32) -> Self {
-        Self {
-            queue_len,
-            adapter: None,
-            request_id,
-        }
-    }
-
-    fn bind_adapter(&mut self, adapter: Arc<AdapterProxy>) {
-        self.adapter = Some(adapter);
-    }
-}
-
-impl Drop for InvokeGuard {
+impl Drop for QueueGuard<'_> {
+    #[inline]
     fn drop(&mut self) {
-        if let Some(ref adapter) = self.adapter {
-            adapter.unregister_response(self.request_id);
-        }
-        self.queue_len.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -171,8 +194,8 @@ pub struct SharedEndpointPool {
     registry_manager: Option<Arc<EndpointManager>>,
     /// Base client transport config (including per-object/global TLS config if set)
     client_config: TarsClientConfig,
-    /// Protocol hook applied to adapters
-    protocol: RwLock<Arc<dyn Protocol>>,
+    /// Optional custom protocol hook applied to adapters (`None` = default `TarsProtocol` fast path)
+    protocol: RwLock<Option<Arc<dyn Protocol>>>,
     /// Protocol version applied to adapter keep-alive pings
     protocol_version: AtomicI16,
     /// Keep-alive interval in ms (0 = disabled)
@@ -189,6 +212,8 @@ pub struct SharedEndpointPool {
     random: Random,
     /// Adapters keyed by canonical endpoint key
     adapters: RwLock<HashMap<String, Arc<AdapterProxy>>>,
+    /// Fast-path cached adapter when `active_endpoints.len() == 1` (skips selector clone + map hash)
+    fast_single_adapter: RwLock<Option<Arc<AdapterProxy>>>,
     /// All active endpoints reported by registry/direct (sorted by `crc32_ieee(ep.key)`)
     all_active_endpoints: RwLock<Vec<Endpoint>>,
     /// Healthy active endpoints currently in selectors (sorted by `crc32_ieee(ep.key)`)
@@ -203,6 +228,8 @@ pub struct SharedEndpointPool {
     check_adapter_keys: Mutex<HashSet<String>>,
     /// Recovered adapters waiting to be probed by the next RPC
     check_adapter_queue: Mutex<VecDeque<Arc<AdapterProxy>>>,
+    /// Fast-path atomic guard so `check_adapter_queue.lock()` is skipped when empty
+    has_check_adapters: AtomicBool,
     /// Optional push callback propagated to existing and future adapters
     push_callback: RwLock<Option<PushCallback>>,
     /// Fallback round-robin counter when all endpoints are tripped
@@ -238,7 +265,7 @@ impl SharedEndpointPool {
             obj_name: obj_name.to_string(),
             registry_manager,
             client_config,
-            protocol: RwLock::new(Arc::new(TarsProtocol::new())),
+            protocol: RwLock::new(None),
             protocol_version: AtomicI16::new(consts::TARS_VERSION),
             keep_alive_interval_ms: AtomicU64::new(keep_alive_interval_ms),
             check_status_interval_ms: if check_status_interval_ms == 0 {
@@ -251,6 +278,7 @@ impl SharedEndpointPool {
             consistent_hash,
             random,
             adapters: RwLock::new(HashMap::new()),
+            fast_single_adapter: RwLock::new(None),
             all_active_endpoints: RwLock::new(sorted_active.clone()),
             active_endpoints: RwLock::new(sorted_active.clone()),
             inactive_endpoints: RwLock::new(inactive_endpoints),
@@ -258,6 +286,7 @@ impl SharedEndpointPool {
             inactive_epf_snapshot: RwLock::new(inactive_snapshot),
             check_adapter_keys: Mutex::new(HashSet::new()),
             check_adapter_queue: Mutex::new(VecDeque::new()),
+            has_check_adapters: AtomicBool::new(false),
             push_callback: RwLock::new(None),
             fallback_idx: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
@@ -266,6 +295,7 @@ impl SharedEndpointPool {
         for ep in &sorted_active {
             pool.get_or_create_adapter(ep);
         }
+        pool.update_fast_single_adapter();
 
         pool.start_check_status_task();
         pool
@@ -318,12 +348,13 @@ impl SharedEndpointPool {
 
     /// Lookup an existing `AdapterProxy` by endpoint (useful for health inspection / tests).
     pub fn get_adapter(&self, endpoint: &Endpoint) -> Option<Arc<AdapterProxy>> {
-        self.adapters.read().get(&ep_key(endpoint)).cloned()
+        let key = ep_key_cow(endpoint);
+        self.adapters.read().get(key.as_ref()).cloned()
     }
 
     /// Update protocol hook on the pool and all existing adapters.
     pub fn set_protocol(&self, protocol: Arc<dyn Protocol>) {
-        *self.protocol.write() = Arc::clone(&protocol);
+        *self.protocol.write() = Some(Arc::clone(&protocol));
         for adapter in self.adapters.read().values() {
             adapter.set_protocol(Arc::clone(&protocol));
         }
@@ -355,22 +386,40 @@ impl SharedEndpointPool {
         }
     }
 
+    /// Refresh the cached single-endpoint fast-path adapter whenever `active_endpoints` changes.
+    fn update_fast_single_adapter(&self) {
+        let sole_ep = {
+            let active = self.active_endpoints.read();
+            if active.len() == 1 {
+                Some(active[0].clone())
+            } else {
+                None
+            }
+        };
+        let cached = sole_ep.map(|ep| self.get_or_create_adapter(&ep));
+        *self.fast_single_adapter.write() = cached;
+    }
+
     /// Get or create an `AdapterProxy` for `endpoint`, configuring transport proto/TLS,
     /// servant name, protocol, keep-alive interval, and push callback.
     pub fn get_or_create_adapter(&self, endpoint: &Endpoint) -> Arc<AdapterProxy> {
-        let key = ep_key(endpoint);
-        if let Some(adapter) = self.adapters.read().get(&key) {
+        let key = ep_key_cow(endpoint);
+        if let Some(adapter) = self.adapters.read().get(key.as_ref()) {
             return Arc::clone(adapter);
         }
 
+        let key_owned = key.into_owned();
         let mut adapters = self.adapters.write();
-        if let Some(adapter) = adapters.get(&key) {
+        if let Some(adapter) = adapters.get(&key_owned) {
             return Arc::clone(adapter);
         }
 
         let cfg = config_for_endpoint(&self.client_config, endpoint);
-        let proto = Arc::clone(&self.protocol.read());
-        let adapter = AdapterProxy::with_protocol(endpoint.clone(), cfg, proto);
+        let custom_proto = self.protocol.read().clone();
+        let adapter = match custom_proto {
+            Some(proto) => AdapterProxy::with_protocol(endpoint.clone(), cfg, proto),
+            None => AdapterProxy::new(endpoint.clone(), cfg),
+        };
         adapter.set_servant_name(self.obj_name.clone());
         adapter.set_protocol_version(self.protocol_version.load(Ordering::Relaxed));
         adapter.set_keep_alive_interval(self.keep_alive_interval_ms.load(Ordering::Relaxed));
@@ -378,7 +427,7 @@ impl SharedEndpointPool {
             adapter.set_push_callback(Arc::clone(cb));
         }
 
-        adapters.insert(key, Arc::clone(&adapter));
+        adapters.insert(key_owned, Arc::clone(&adapter));
         adapter
     }
 
@@ -424,6 +473,7 @@ impl SharedEndpointPool {
                 let mut keys = self.check_adapter_keys.lock();
                 if keys.insert(key.clone()) {
                     self.check_adapter_queue.lock().push_back(adapter);
+                    self.has_check_adapters.store(true, Ordering::Release);
                     debug!(
                         obj = %self.obj_name,
                         ep = %key,
@@ -445,6 +495,7 @@ impl SharedEndpointPool {
         let _ = self.mod_hash.remove(ep);
         let _ = self.consistent_hash.remove(ep);
         let _ = self.random.remove(ep);
+        self.update_fast_single_adapter();
     }
 
     /// Re-add a recovered endpoint to `active_endpoints` (CRC32-sorted) and all 4 selectors
@@ -475,6 +526,7 @@ impl SharedEndpointPool {
         let _ = self.random.add(ep.clone());
         // Refresh ModHash with the full CRC32-sorted list to guarantee deterministic index order
         self.mod_hash.refresh(sorted_active);
+        self.update_fast_single_adapter();
 
         if let Some(ref rm) = self.registry_manager {
             rm.mark_alive(&ep).await;
@@ -547,6 +599,8 @@ impl SharedEndpointPool {
             keys.retain(|k| active_keys.contains(k));
             let mut queue = self.check_adapter_queue.lock();
             queue.retain(|adp| active_keys.contains(&ep_key(adp.endpoint())));
+            self.has_check_adapters
+                .store(!queue.is_empty(), Ordering::Release);
         }
 
         // Build healthy active list: filter out locally tripped adapters so refresh does not re-enable them
@@ -582,27 +636,51 @@ impl SharedEndpointPool {
         for ep in &active {
             self.get_or_create_adapter(ep);
         }
+        self.update_fast_single_adapter();
     }
 
     /// Select an adapter for `msg`. Returns `(adapter, need_check)`:
     /// - Pops a recovered adapter from `check_adapter_queue` first (`need_check = true`).
+    /// - Uses lock-minimal single-endpoint fast path when exactly 1 healthy endpoint exists.
     /// - Routes by `ConsistentHash`, `ModHash`, or `RoundRobin` across healthy endpoints.
     /// - If all endpoints are currently tripped (selectors empty), falls back to probing one
     ///   endpoint from `all_active_endpoints` with `need_check = true`.
     pub fn select_adapter(&self, msg: &Message) -> Result<(Arc<AdapterProxy>, bool)> {
+        self.select_adapter_hint(msg)
+    }
+
+    fn select_adapter_hint(
+        &self,
+        msg: &dyn tars_util::selector::Message,
+    ) -> Result<(Arc<AdapterProxy>, bool)> {
         // 1. Check probe queue first (recovered adapters waiting for a live probe)
-        if let Some(adp) = self.check_adapter_queue.lock().pop_front() {
-            let key = ep_key(adp.endpoint());
-            self.check_adapter_keys.lock().remove(&key);
-            if !adp.is_closed() {
-                return Ok((adp, true));
+        if self.has_check_adapters.load(Ordering::Acquire) {
+            let popped = {
+                let mut queue = self.check_adapter_queue.lock();
+                let adp = queue.pop_front();
+                if queue.is_empty() {
+                    self.has_check_adapters.store(false, Ordering::Release);
+                }
+                adp
+            };
+            if let Some(adp) = popped {
+                let key = ep_key(adp.endpoint());
+                self.check_adapter_keys.lock().remove(&key);
+                if !adp.is_closed() {
+                    return Ok((adp, true));
+                }
             }
         }
 
-        // 2. Try configured selector over healthy active endpoints
-        let selected_ep = if msg.is_hash && msg.hash_type == HashType::ConsistentHash {
+        // 2. Single-healthy-endpoint fast path (zero Endpoint clone, zero map lookup)
+        if let Some(ref adp) = *self.fast_single_adapter.read() {
+            return Ok((Arc::clone(adp), false));
+        }
+
+        // 3. Try configured selector over healthy active endpoints
+        let selected_ep = if msg.is_hash() && msg.hash_type() == HashType::ConsistentHash {
             self.consistent_hash.select(msg)
-        } else if msg.is_hash && msg.hash_type == HashType::ModHash {
+        } else if msg.is_hash() && msg.hash_type() == HashType::ModHash {
             self.mod_hash.select(msg)
         } else {
             self.round_robin.select(msg)
@@ -613,7 +691,7 @@ impl SharedEndpointPool {
             return Ok((adapter, false));
         }
 
-        // 3. Fallback when every active endpoint is locally tripped: probe one from all_active_endpoints
+        // 4. Fallback when every active endpoint is locally tripped: probe one from all_active_endpoints
         let all = self.all_active_endpoints.read();
         if all.is_empty() {
             return Err(TarsError::NoEndpoint);
@@ -654,8 +732,12 @@ pub struct ServantProxy {
     obj_queue_max: AtomicI32,
     /// Optional stat reporter wired into invoke lifecycle
     stat_reporter: RwLock<Option<Arc<StatReporter>>>,
+    /// Fast atomic flag mirroring `stat_reporter.is_some()` (avoids RwLock on hot path)
+    has_stat_reporter: AtomicBool,
     /// Optional client filters/middlewares wired into invoke lifecycle
     filters: RwLock<Option<FilterSource>>,
+    /// Fast atomic flag mirroring `filters.is_some()` (avoids RwLock when no filter source attached)
+    has_filter_source: AtomicBool,
 }
 
 impl ServantProxy {
@@ -683,7 +765,9 @@ impl ServantProxy {
             queue_len: Arc::new(AtomicI32::new(0)),
             obj_queue_max: AtomicI32::new(obj_queue_max),
             stat_reporter: RwLock::new(None),
+            has_stat_reporter: AtomicBool::new(false),
             filters: RwLock::new(None),
+            has_filter_source: AtomicBool::new(false),
         }
     }
 
@@ -695,21 +779,26 @@ impl ServantProxy {
     /// Attach a `StatReporter` for automatic client-side metrics reporting.
     pub fn set_stat_reporter(&self, reporter: Arc<StatReporter>) {
         *self.stat_reporter.write() = Some(reporter);
+        self.has_stat_reporter.store(true, Ordering::Release);
     }
 
     /// Detach any `StatReporter` (used by internal `StatObj` proxy to prevent recursive reporting).
     pub fn clear_stat_reporter(&self) {
         *self.stat_reporter.write() = None;
+        self.has_stat_reporter.store(false, Ordering::Release);
     }
 
     /// Attach a standalone client `Filters` snapshot.
     pub fn set_filters(&self, filters: Arc<Filters>) {
+        let active = filters.has_client_filters();
         *self.filters.write() = Some(FilterSource::Snapshot(filters));
+        self.has_filter_source.store(active, Ordering::Release);
     }
 
     /// Attach a live shared `Arc<RwLock<Filters>>` (wired from `Application` / `Communicator`).
     pub fn set_shared_filters(&self, filters: Arc<RwLock<Filters>>) {
         *self.filters.write() = Some(FilterSource::Shared(filters));
+        self.has_filter_source.store(true, Ordering::Release);
     }
 
     /// Get service name
@@ -794,85 +883,128 @@ impl ServantProxy {
             .refresh_endpoints_with_inactive(active, inactive);
     }
 
-    /// Merge context key-values, request status, dyeing, and `TarsTrace` span propagation
-    /// into the outgoing `RequestPacket`.
-    fn apply_context_to_request(ctx: &Context, req: &mut RequestPacket) {
-        for (k, v) in ctx.req_context() {
-            req.context.entry(k).or_insert(v);
-        }
+    /// Single-lock consolidation of `effective_timeout` + `apply_context_to_request` +
+    /// `apply_client_hash` (1 `Context` read lock instead of 7 separate acquisitions).
+    ///
+    /// Returns `(timeout, has_trace)`.
+    fn prepare_from_context(
+        &self,
+        ctx: &Context,
+        req: &mut RequestPacket,
+        route: &mut RouteHint,
+    ) -> Result<(Duration, bool)> {
+        let default_timeout = self.timeout();
+        let deadline = ctx.deadline();
 
-        for (k, v) in ctx.req_status() {
-            req.status.entry(k).or_insert(v);
-        }
-
-        if let Some(dye_key) = ctx.get_dyeing_key() {
-            if !dye_key.is_empty() {
-                req.status
-                    .insert(consts::STATUS_DYED_KEY.to_string(), dye_key);
-                req.add_message_type(consts::TARS_MESSAGE_TYPE_DYED);
+        let (mut timeout, has_trace) = ctx.with_state_ref(|st| -> Result<(Duration, bool)> {
+            let mut timeout = default_timeout;
+            if let Some(ct) = st.client_timeout {
+                if ct.is_zero() {
+                    return Err(TarsError::Timeout(0));
+                }
+                timeout = ct;
             }
-        }
 
-        if let Some(trace_key) = ctx.get_trace_key() {
-            if !trace_key.is_empty() {
-                // If structured TarsTrace key (`traceID|parentSpanID[|spanID]`), ensure span_id
-                // is generated and propagate compact `<traceID>|<spanID>` per TarsGo `servant.go:136-144`.
-                // Opaque trace keys (e.g., `"trace-key-1"`) are preserved verbatim.
-                let mut sc = SpanContext::new();
-                let outgoing_key = if sc.init(&trace_key) {
-                    if sc.span_id().is_empty() {
-                        sc.new_span();
-                    }
-                    let cs_key = sc.key(SpanType::Cs);
-                    debug!(trace_cs = %cs_key, servant = %req.s_servant_name, func = %req.s_func_name, "TarsTrace CS");
-                    sc.full_key(false)
+            if let Some(ref req_ctx) = st.req_context {
+                for (k, v) in req_ctx.iter() {
+                    req.context.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+
+            if let Some(ref req_st) = st.req_status {
+                for (k, v) in req_st.iter() {
+                    req.status.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+
+            let dye_key = st.dyeing_key.as_deref().or_else(|| {
+                st.req_status
+                    .as_deref()
+                    .and_then(|m| m.get(consts::STATUS_DYED_KEY).map(String::as_str))
+            });
+            if let Some(dk) = dye_key {
+                if !dk.is_empty() {
+                    req.status
+                        .insert(consts::STATUS_DYED_KEY.to_string(), dk.to_owned());
+                    req.add_message_type(consts::TARS_MESSAGE_TYPE_DYED);
+                }
+            }
+
+            let trace_key = st.trace_key.as_deref().or_else(|| {
+                st.req_status
+                    .as_deref()
+                    .and_then(|m| m.get(consts::STATUS_TRACE_KEY).map(String::as_str))
+            });
+            let mut has_trace = false;
+            if let Some(tk) = trace_key {
+                if !tk.is_empty() {
+                    has_trace = true;
+                    let mut sc = SpanContext::new();
+                    let outgoing_key = if sc.init(tk) {
+                        if sc.span_id().is_empty() {
+                            sc.new_span();
+                        }
+                        let cs_key = sc.key(SpanType::Cs);
+                        debug!(
+                            trace_cs = %cs_key,
+                            servant = %req.s_servant_name,
+                            func = %req.s_func_name,
+                            "TarsTrace CS"
+                        );
+                        sc.full_key(false)
+                    } else {
+                        tk.to_owned()
+                    };
+                    req.status
+                        .insert(consts::STATUS_TRACE_KEY.to_string(), outgoing_key);
+                    req.add_message_type(consts::TARS_MESSAGE_TYPE_TRACE);
+                }
+            }
+
+            if !route.is_hash && st.client_hash.is_hash {
+                route.is_hash = true;
+                route.hash_code = st.client_hash.hash_code;
+                route.hash_type = if st.client_hash.hash_type == 1 {
+                    HashType::ConsistentHash
                 } else {
-                    trace_key
+                    HashType::ModHash
                 };
-                req.status
-                    .insert(consts::STATUS_TRACE_KEY.to_string(), outgoing_key);
-                req.add_message_type(consts::TARS_MESSAGE_TYPE_TRACE);
+                req.add_message_type(consts::TARS_MESSAGE_TYPE_HASH);
             }
-        }
-    }
 
-    /// Compute effective timeout aligned with `TarsGo/tars/servant.go:167-180`:
-    /// - Starts with proxy default `self.timeout()`.
-    /// - Explicit `Context::client_timeout()` overrides default (NOT clamped by `.min(default)`).
-    /// - Explicit `Context::remaining()` (deadline) overrides timeout (NOT clamped by `.min(default)`).
-    /// - Returns `Err(TarsError::Timeout(0))` immediately if already expired.
-    fn effective_timeout(&self, ctx: &Context) -> Result<Duration> {
-        let mut timeout = self.timeout();
-        if let Some(ct) = ctx.client_timeout() {
-            if ct.is_zero() {
-                return Err(TarsError::Timeout(0));
-            }
-            timeout = ct;
-        }
-        if let Some(rem) = ctx.remaining() {
+            Ok((timeout, has_trace))
+        })?;
+
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 return Err(TarsError::Timeout(0));
             }
             timeout = rem;
         }
-        Ok(timeout)
+
+        req.i_timeout = timeout.as_millis().min(i32::MAX as u128) as i32;
+        Ok((timeout, has_trace))
     }
 
-    /// Apply `Context::client_hash()` to `Message` if hash routing was not already set explicitly.
-    fn apply_client_hash(ctx: &Context, msg: &mut Message) {
-        if !msg.is_hash {
-            let ch = ctx.client_hash();
-            if ch.is_hash {
-                msg.is_hash = true;
-                msg.hash_code = ch.hash_code;
-                msg.hash_type = if ch.hash_type == 1 {
-                    HashType::ConsistentHash
-                } else {
-                    HashType::ModHash
-                };
-                msg.req.add_message_type(consts::TARS_MESSAGE_TYPE_HASH);
-            }
+    #[cfg(test)]
+    fn effective_timeout(&self, ctx: &Context) -> Result<Duration> {
+        let mut req = RequestPacket::new();
+        let mut route = RouteHint::default();
+        self.prepare_from_context(ctx, &mut req, &mut route)
+            .map(|(t, _)| t)
+    }
+
+    #[inline]
+    fn has_active_filters(&self) -> bool {
+        if !self.has_filter_source.load(Ordering::Acquire) {
+            return false;
         }
+        self.filters
+            .read()
+            .as_ref()
+            .map(|src| src.has_client_filters())
+            .unwrap_or(false)
     }
 
     /// Invoke a remote method
@@ -884,23 +1016,25 @@ impl ServantProxy {
         status: HashMap<String, String>,
         context: HashMap<String, String>,
     ) -> Result<ResponsePacket> {
-        let timeout = self.effective_timeout(&ctx)?;
-        let mut msg = Message::new();
+        let mut req = RequestPacket::new();
+        req.i_version = self.version();
+        req.c_packet_type = consts::TARS_NORMAL;
+        req.s_servant_name = self.name.clone();
+        req.s_func_name = func_name.to_string();
+        req.s_buffer = buffer.into();
+        req.status = status;
+        req.context = context;
 
-        msg.req.i_version = self.version();
-        msg.req.c_packet_type = consts::TARS_NORMAL;
-        msg.req.i_request_id = gen_request_id();
-        msg.req.s_servant_name = self.name.clone();
-        msg.req.s_func_name = func_name.to_string();
-        msg.req.s_buffer = buffer.into();
-        msg.req.i_timeout = timeout.as_millis().min(i32::MAX as u128) as i32;
-        msg.req.status = status;
-        msg.req.context = context;
+        let mut route = RouteHint::default();
+        let (timeout, has_trace) = self.prepare_from_context(&ctx, &mut req, &mut route)?;
 
-        Self::apply_context_to_request(&ctx, &mut msg.req);
-        Self::apply_client_hash(&ctx, &mut msg);
+        if !self.has_active_filters() {
+            return self
+                .invoke_fast_twoway(ctx, req, route, timeout, has_trace)
+                .await;
+        }
 
-        let finished = self.invoke_inner(ctx, msg, timeout).await?;
+        let finished = self.invoke_with_filters(ctx, req, route, timeout).await?;
         finished
             .resp
             .ok_or_else(|| TarsError::Protocol("invoke returned without response".into()))
@@ -916,23 +1050,24 @@ impl ServantProxy {
         status: HashMap<String, String>,
         context: HashMap<String, String>,
     ) -> Result<()> {
-        let timeout = self.effective_timeout(&ctx)?;
-        let mut msg = Message::new();
+        let mut req = RequestPacket::new();
+        req.i_version = self.version();
+        req.c_packet_type = consts::TARS_ONEWAY;
+        req.i_request_id = gen_request_id();
+        req.s_servant_name = self.name.clone();
+        req.s_func_name = func_name.to_string();
+        req.s_buffer = buffer.into();
+        req.status = status;
+        req.context = context;
 
-        msg.req.i_version = self.version();
-        msg.req.c_packet_type = consts::TARS_ONEWAY;
-        msg.req.i_request_id = gen_request_id();
-        msg.req.s_servant_name = self.name.clone();
-        msg.req.s_func_name = func_name.to_string();
-        msg.req.s_buffer = buffer.into();
-        msg.req.i_timeout = timeout.as_millis().min(i32::MAX as u128) as i32;
-        msg.req.status = status;
-        msg.req.context = context;
+        let mut route = RouteHint::default();
+        let (timeout, _) = self.prepare_from_context(&ctx, &mut req, &mut route)?;
 
-        Self::apply_context_to_request(&ctx, &mut msg.req);
-        Self::apply_client_hash(&ctx, &mut msg);
+        if !self.has_active_filters() {
+            return self.invoke_fast_oneway(ctx, req, route).await;
+        }
 
-        let _ = self.invoke_inner(ctx, msg, timeout).await?;
+        let _ = self.invoke_with_filters(ctx, req, route, timeout).await?;
         Ok(())
     }
 
@@ -945,157 +1080,321 @@ impl ServantProxy {
         hash_code: u32,
         hash_type: HashType,
     ) -> Result<ResponsePacket> {
-        let timeout = self.effective_timeout(&ctx)?;
-        let mut msg = Message::new();
+        let mut req = RequestPacket::new();
+        req.i_version = self.version();
+        req.c_packet_type = consts::TARS_NORMAL;
+        req.s_servant_name = self.name.clone();
+        req.s_func_name = func_name.to_string();
+        req.s_buffer = buffer.into();
+        req.add_message_type(consts::TARS_MESSAGE_TYPE_HASH);
 
-        msg.req.i_version = self.version();
-        msg.req.c_packet_type = consts::TARS_NORMAL;
-        msg.req.i_request_id = gen_request_id();
-        msg.req.s_servant_name = self.name.clone();
-        msg.req.s_func_name = func_name.to_string();
-        msg.req.s_buffer = buffer.into();
-        msg.req.i_timeout = timeout.as_millis().min(i32::MAX as u128) as i32;
-        msg.req.add_message_type(consts::TARS_MESSAGE_TYPE_HASH);
+        let mut route = RouteHint {
+            is_hash: true,
+            hash_code,
+            hash_type,
+        };
+        let (timeout, has_trace) = self.prepare_from_context(&ctx, &mut req, &mut route)?;
 
-        msg.is_hash = true;
-        msg.hash_code = hash_code;
-        msg.hash_type = hash_type;
+        if !self.has_active_filters() {
+            return self
+                .invoke_fast_twoway(ctx, req, route, timeout, has_trace)
+                .await;
+        }
 
-        Self::apply_context_to_request(&ctx, &mut msg.req);
-
-        let finished = self.invoke_inner(ctx, msg, timeout).await?;
+        let finished = self.invoke_with_filters(ctx, req, route, timeout).await?;
         finished
             .resp
             .ok_or_else(|| TarsError::Protocol("invoke_hash returned without response".into()))
     }
 
-    /// Unified invoke entry point: executes client filters (with `select_adapter` INSIDE the
-    /// filter chain) and reports client-side `StatReporter` metrics once around the entire call.
-    async fn invoke_inner(
+    /// Report client-side statistics when a `StatReporter` is attached.
+    #[cold]
+    fn report_client_stat<T>(
+        &self,
+        stat: &StatReporter,
+        func_name: &str,
+        is_oneway: bool,
+        ep: Option<&Endpoint>,
+        result: &Result<T>,
+        start: Instant,
+    ) {
+        let cost_ms = start.elapsed().as_millis() as i64;
+        let (slave_ip, slave_port, slave_set_id) = match ep {
+            Some(e) => (e.host.as_str(), e.port as i32, e.set_id.as_str()),
+            None => ("", 0, ""),
+        };
+
+        if is_oneway {
+            let ret = match result {
+                Ok(_) => 0,
+                Err(e) => e.error_code(),
+            };
+            stat.report_oneway(
+                &self.name,
+                func_name,
+                slave_ip,
+                slave_port,
+                slave_set_id,
+                ret,
+                cost_ms,
+            );
+        } else {
+            match result {
+                Ok(_) => {
+                    stat.report_client(
+                        &self.name,
+                        func_name,
+                        slave_ip,
+                        slave_port,
+                        slave_set_id,
+                        0,
+                        1,
+                        0,
+                        0,
+                        cost_ms,
+                    );
+                }
+                Err(TarsError::Timeout(_)) => {
+                    stat.report_client(
+                        &self.name,
+                        func_name,
+                        slave_ip,
+                        slave_port,
+                        slave_set_id,
+                        consts::TARS_INVOKE_TIMEOUT,
+                        0,
+                        1,
+                        0,
+                        cost_ms,
+                    );
+                }
+                Err(e) => {
+                    stat.report_client(
+                        &self.name,
+                        func_name,
+                        slave_ip,
+                        slave_port,
+                        slave_set_id,
+                        e.error_code(),
+                        0,
+                        0,
+                        1,
+                        cost_ms,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Zero-overhead no-filter two-way fast path:
+    /// - Uses generational `ResponseWaiter` slot (0 `DashMap`, 0 `oneshot` heap alloc)
+    /// - Skips `Message::new()` / `Message::finish()` clock calls, `Arc<RwLock<Option<Endpoint>>>`,
+    ///   and redundant `Context` writebacks when caller does not hold another `Context` clone.
+    async fn invoke_fast_twoway(
         &self,
         ctx: Context,
-        msg: Message,
+        mut req: RequestPacket,
+        route: RouteHint,
+        timeout: Duration,
+        has_trace: bool,
+    ) -> Result<ResponsePacket> {
+        let stat = if self.has_stat_reporter.load(Ordering::Acquire) {
+            self.stat_reporter.read().clone()
+        } else {
+            None
+        };
+        let stat_start = stat.as_ref().map(|_| Instant::now());
+        let mut selected_adapter: Option<Arc<AdapterProxy>> = None;
+        let obj_queue_max = self.obj_queue_max.load(Ordering::Relaxed);
+
+        let result: Result<ResponsePacket> = async {
+            let (adapter, need_check) = self.pool.select_adapter_hint(&route)?;
+            if stat.is_some() {
+                selected_adapter = Some(Arc::clone(&adapter));
+            }
+
+            let prev_queue = self.queue_len.fetch_add(1, Ordering::AcqRel);
+            if obj_queue_max > 0 && prev_queue >= obj_queue_max {
+                self.queue_len.fetch_sub(1, Ordering::AcqRel);
+                return Err(TarsError::QueueFull);
+            }
+            let _queue_guard = QueueGuard(&self.queue_len);
+
+            let ctx_shared = ctx.is_shared();
+            if ctx_shared {
+                let ep = adapter.endpoint();
+                ctx.set_server_addr(&ep.host, ep.port);
+            }
+
+            let waiter = adapter.acquire_response_waiter();
+            req.i_request_id = waiter.request_id();
+
+            if let Err(e) = adapter.send_take_body(&mut req).await {
+                adapter.fail_add();
+                return Err(e);
+            }
+
+            match tokio::time::timeout(timeout, waiter).await {
+                Ok(Ok(resp)) => {
+                    if need_check {
+                        let ep = adapter.endpoint().clone();
+                        adapter.reset();
+                        self.pool.add_alive_ep(ep).await;
+                    }
+                    adapter.success_add();
+
+                    if ctx_shared {
+                        if !resp.status.is_empty() {
+                            ctx.set_res_status(resp.status.clone());
+                        }
+                        if !resp.context.is_empty() {
+                            ctx.set_res_context(resp.context.clone());
+                        }
+                    }
+
+                    if has_trace {
+                        if let Some(trace_key) = ctx.get_trace_key() {
+                            let mut sc = SpanContext::new();
+                            if sc.init(&trace_key) {
+                                debug!(
+                                    trace_cr = %sc.key(SpanType::Cr),
+                                    ret = resp.i_ret,
+                                    "TarsTrace CR"
+                                );
+                            }
+                        }
+                    }
+
+                    if resp.is_success() {
+                        Ok(resp)
+                    } else {
+                        Err(TarsError::ServerError {
+                            code: resp.i_ret,
+                            message: resp.s_result_desc,
+                        })
+                    }
+                }
+                Ok(Err(())) => {
+                    adapter.fail_add();
+                    Err(TarsError::ConnectionClosed)
+                }
+                Err(_) => {
+                    adapter.fail_add();
+                    Err(TarsError::Timeout(timeout.as_millis() as u64))
+                }
+            }
+        }
+        .await;
+
+        if let (Some(stat), Some(start)) = (stat, stat_start) {
+            let ep = selected_adapter.as_deref().map(AdapterProxy::endpoint);
+            self.report_client_stat(&stat, &req.s_func_name, false, ep, &result, start);
+        }
+
+        result
+    }
+
+    /// Zero-overhead no-filter one-way fast path.
+    async fn invoke_fast_oneway(
+        &self,
+        ctx: Context,
+        mut req: RequestPacket,
+        route: RouteHint,
+    ) -> Result<()> {
+        let stat = if self.has_stat_reporter.load(Ordering::Acquire) {
+            self.stat_reporter.read().clone()
+        } else {
+            None
+        };
+        let stat_start = stat.as_ref().map(|_| Instant::now());
+        let mut selected_adapter: Option<Arc<AdapterProxy>> = None;
+        let obj_queue_max = self.obj_queue_max.load(Ordering::Relaxed);
+
+        let result: Result<()> = async {
+            let (adapter, _need_check) = self.pool.select_adapter_hint(&route)?;
+            if stat.is_some() {
+                selected_adapter = Some(Arc::clone(&adapter));
+            }
+
+            let prev_queue = self.queue_len.fetch_add(1, Ordering::AcqRel);
+            if obj_queue_max > 0 && prev_queue >= obj_queue_max {
+                self.queue_len.fetch_sub(1, Ordering::AcqRel);
+                return Err(TarsError::QueueFull);
+            }
+            let _queue_guard = QueueGuard(&self.queue_len);
+
+            if ctx.is_shared() {
+                let ep = adapter.endpoint();
+                ctx.set_server_addr(&ep.host, ep.port);
+            }
+
+            if let Err(e) = adapter.send_take_body(&mut req).await {
+                adapter.fail_add();
+                return Err(e);
+            }
+            adapter.success_add();
+            Ok(())
+        }
+        .await;
+
+        if let (Some(stat), Some(start)) = (stat, stat_start) {
+            let ep = selected_adapter.as_deref().map(AdapterProxy::endpoint);
+            self.report_client_stat(&stat, &req.s_func_name, true, ep, &result, start);
+        }
+
+        result
+    }
+
+    /// Filter-chain invoke entry point: executes client filters (with `select_adapter` INSIDE
+    /// the filter chain) and reports client-side `StatReporter` metrics once around the call.
+    async fn invoke_with_filters(
+        &self,
+        ctx: Context,
+        mut req: RequestPacket,
+        route: RouteHint,
         timeout: Duration,
     ) -> Result<Message> {
         let start = Instant::now();
-        let func_name = msg.req.s_func_name.clone();
-        let is_oneway = msg.req.c_packet_type == consts::TARS_ONEWAY;
+        let func_name = req.s_func_name.clone();
+        let is_oneway = req.c_packet_type == consts::TARS_ONEWAY;
+        if req.i_request_id == 0 {
+            req.i_request_id = gen_request_id();
+        }
+        let mut msg = Message::with_request(req);
+        msg.is_hash = route.is_hash;
+        msg.hash_code = route.hash_code;
+        msg.hash_type = route.hash_type;
+
         let selected_ep: Arc<RwLock<Option<Endpoint>>> = Arc::new(RwLock::new(None));
         let obj_queue_max = self.obj_queue_max.load(Ordering::Relaxed);
 
-        let has_filters = self
+        let pool = Arc::clone(&self.pool);
+        let queue_len = Arc::clone(&self.queue_len);
+        let ep_slot = Arc::clone(&selected_ep);
+        let invoke_fn: InvokeFn = Arc::new(move |c, m, t| {
+            let pool = Arc::clone(&pool);
+            let queue_len = Arc::clone(&queue_len);
+            let ep_slot = Arc::clone(&ep_slot);
+            Box::pin(async move {
+                Self::do_invoke_core(pool, queue_len, obj_queue_max, ep_slot, c, m, t).await
+            })
+        });
+        let filter_chain = self
             .filters
             .read()
             .as_ref()
-            .map(|src| src.has_client_filters())
-            .unwrap_or(false);
+            .and_then(|src| src.build_client_chain(Arc::clone(&invoke_fn)));
 
-        let result = if has_filters {
-            let pool = Arc::clone(&self.pool);
-            let queue_len = Arc::clone(&self.queue_len);
-            let ep_slot = Arc::clone(&selected_ep);
-            let invoke_fn: InvokeFn = Arc::new(move |c, m, t| {
-                let pool = Arc::clone(&pool);
-                let queue_len = Arc::clone(&queue_len);
-                let ep_slot = Arc::clone(&ep_slot);
-                Box::pin(async move {
-                    Self::do_invoke_core(pool, queue_len, obj_queue_max, ep_slot, c, m, t, false)
-                        .await
-                })
-            });
-            let filter_chain = self
-                .filters
-                .read()
-                .as_ref()
-                .and_then(|src| src.build_client_chain(Arc::clone(&invoke_fn)));
-            if let Some(chain) = filter_chain {
-                chain(ctx, msg, invoke_fn, timeout).await
-            } else {
-                invoke_fn(ctx, msg, timeout).await
-            }
+        let result = if let Some(chain) = filter_chain {
+            chain(ctx, msg, invoke_fn, timeout).await
         } else {
-            Self::do_invoke_core(
-                Arc::clone(&self.pool),
-                Arc::clone(&self.queue_len),
-                obj_queue_max,
-                Arc::clone(&selected_ep),
-                ctx,
-                msg,
-                timeout,
-                true,
-            )
-            .await
+            invoke_fn(ctx, msg, timeout).await
         };
 
-        // Report client statistics ONCE around the entire invoke (covers selection errors,
-        // queue full, filter errors, send errors, timeouts, server errors, oneway, success).
-        if let Some(stat) = self.stat_reporter.read().clone() {
-            let cost_ms = start.elapsed().as_millis() as i64;
-            let ep = selected_ep.read().clone();
-            let (slave_ip, slave_port, slave_set_id) = match ep {
-                Some(ref e) => (e.host.as_str(), e.port as i32, e.set_id.as_str()),
-                None => ("", 0, ""),
-            };
-
-            if is_oneway {
-                let ret = match &result {
-                    Ok(_) => 0,
-                    Err(e) => e.error_code(),
-                };
-                stat.report_oneway(
-                    &self.name,
-                    &func_name,
-                    slave_ip,
-                    slave_port,
-                    slave_set_id,
-                    ret,
-                    cost_ms,
-                );
-            } else {
-                match &result {
-                    Ok(_) => {
-                        stat.report_client(
-                            &self.name,
-                            &func_name,
-                            slave_ip,
-                            slave_port,
-                            slave_set_id,
-                            0,
-                            1,
-                            0,
-                            0,
-                            cost_ms,
-                        );
-                    }
-                    Err(TarsError::Timeout(_)) => {
-                        stat.report_client(
-                            &self.name,
-                            &func_name,
-                            slave_ip,
-                            slave_port,
-                            slave_set_id,
-                            consts::TARS_INVOKE_TIMEOUT,
-                            0,
-                            1,
-                            0,
-                            cost_ms,
-                        );
-                    }
-                    Err(e) => {
-                        stat.report_client(
-                            &self.name,
-                            &func_name,
-                            slave_ip,
-                            slave_port,
-                            slave_set_id,
-                            e.error_code(),
-                            0,
-                            0,
-                            1,
-                            cost_ms,
-                        );
-                    }
-                }
+        if self.has_stat_reporter.load(Ordering::Acquire) {
+            if let Some(stat) = self.stat_reporter.read().clone() {
+                let ep = selected_ep.read().clone();
+                self.report_client_stat(&stat, &func_name, is_oneway, ep.as_ref(), &result, start);
             }
         }
 
@@ -1103,7 +1402,6 @@ impl ServantProxy {
     }
 
     /// Core transport invocation executed inside the filter chain (aligned with `TarsGo/tars/servant.go:227-295`).
-    #[allow(clippy::too_many_arguments)]
     async fn do_invoke_core(
         pool: Arc<SharedEndpointPool>,
         queue_len: Arc<AtomicI32>,
@@ -1112,7 +1410,6 @@ impl ServantProxy {
         ctx: Context,
         mut msg: Message,
         timeout: Duration,
-        take_body: bool,
     ) -> Result<Message> {
         // Select adapter INSIDE the filter chain so pre-filters/middlewares can modify
         // `msg.is_hash`, `msg.hash_code`, `msg.hash_type`, or `ctx` before endpoint selection.
@@ -1124,28 +1421,16 @@ impl ServantProxy {
             queue_len.fetch_sub(1, Ordering::AcqRel);
             return Err(TarsError::QueueFull);
         }
+        let _queue_guard = QueueGuard(&queue_len);
 
-        let req_id = msg.req.i_request_id;
         let is_oneway = msg.req.c_packet_type == consts::TARS_ONEWAY;
 
-        // Cancel-safe guard releases `queue_len` and unregisters pending response on drop
-        let mut guard = InvokeGuard::new(queue_len, req_id);
-        if !is_oneway {
-            guard.bind_adapter(Arc::clone(&adapter));
-        }
-
         let ep = adapter.endpoint().clone();
-        ctx.set_server_ip(ep.host.clone());
-        ctx.set_server_port(ep.port);
+        ctx.set_server_addr(&ep.host, ep.port);
         *selected_ep.write() = Some(ep.clone());
 
         if is_oneway {
-            let send_res = if take_body {
-                adapter.send_take_body(&mut msg.req).await
-            } else {
-                adapter.send(&msg.req).await
-            };
-            if let Err(e) = send_res {
+            if let Err(e) = adapter.send(&msg.req).await {
                 adapter.fail_add();
                 return Err(e);
             }
@@ -1155,22 +1440,14 @@ impl ServantProxy {
             return Ok(msg);
         }
 
-        let rx = adapter.register_response(req_id);
-        let send_res = if take_body {
-            adapter.send_take_body(&mut msg.req).await
-        } else {
-            adapter.send(&msg.req).await
-        };
-        if let Err(e) = send_res {
-            adapter.unregister_response(req_id);
+        let waiter = adapter.acquire_response_waiter();
+        msg.req.i_request_id = waiter.request_id();
+        if let Err(e) = adapter.send(&msg.req).await {
             adapter.fail_add();
             return Err(e);
         }
 
-        let wait_res = tokio::time::timeout(timeout, rx).await;
-        adapter.unregister_response(req_id);
-
-        match wait_res {
+        match tokio::time::timeout(timeout, waiter).await {
             Ok(Ok(resp)) => {
                 // On successful probe of a recovered adapter, call `reset()` to clear historical
                 // failure counters and re-add the endpoint to all selectors!
@@ -1180,18 +1457,23 @@ impl ServantProxy {
                 }
                 adapter.success_add();
 
-                // Write back response status & context onto shared Context state
-                ctx.set_res_status(resp.status.clone());
-                ctx.set_res_context(resp.context.clone());
+                if !resp.status.is_empty() {
+                    ctx.set_res_status(resp.status.clone());
+                }
+                if !resp.context.is_empty() {
+                    ctx.set_res_context(resp.context.clone());
+                }
 
-                if let Some(trace_key) = ctx.get_trace_key() {
-                    let mut sc = SpanContext::new();
-                    if sc.init(&trace_key) {
-                        debug!(
-                            trace_cr = %sc.key(SpanType::Cr),
-                            ret = resp.i_ret,
-                            "TarsTrace CR"
-                        );
+                if msg.req.has_message_type(consts::TARS_MESSAGE_TYPE_TRACE) {
+                    if let Some(trace_key) = ctx.get_trace_key() {
+                        let mut sc = SpanContext::new();
+                        if sc.init(&trace_key) {
+                            debug!(
+                                trace_cr = %sc.key(SpanType::Cr),
+                                ret = resp.i_ret,
+                                "TarsTrace CR"
+                            );
+                        }
                     }
                 }
 
@@ -1208,7 +1490,7 @@ impl ServantProxy {
                     Err(TarsError::ServerError { code, message })
                 }
             }
-            Ok(Err(_)) => {
+            Ok(Err(())) => {
                 adapter.fail_add();
                 msg.status = consts::TARS_PROXY_CONNECT_ERR;
                 msg.finish();

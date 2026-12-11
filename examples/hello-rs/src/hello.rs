@@ -290,13 +290,7 @@ pub mod test_app {
             let mut __buf = Buffer::with_capacity(64usize + name.len());
             no.encode(&mut __buf, 1)?;
             name.encode(&mut __buf, 2)?;
-            let __resp = self.proxy.invoke(ctx.clone(), "hello", __buf.into_bytes(), HashMap::new(), HashMap::new()).await?;
-            if !__resp.status.is_empty() {
-                ctx.set_res_status(__resp.status);
-            }
-            if !__resp.context.is_empty() {
-                ctx.set_res_context(__resp.context);
-            }
+            let __resp = self.proxy.invoke(ctx, "hello", __buf.into_bytes(), HashMap::new(), HashMap::new()).await?;
             let mut __reader = Reader::new(&__resp.s_buffer);
             let mut __ret: String = Default::default();
             __reader.read_string_into(&mut __ret, 0, true)?;
@@ -463,21 +457,30 @@ pub mod test_app {
             }
             let mut __expired = false;
             if __req.i_timeout > 0 {
-                let __now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                let __recv_ts = ctx.recv_pkg_ts_mut();
-                let __elapsed_ms = if __recv_ts > 0 { (__now_ms - __recv_ts).max(0) } else { 0 };
-                let __remaining_ms = (__req.i_timeout as i64) - __elapsed_ms;
-                if __remaining_ms <= 0 {
-                    ctx.set_timeout_at(std::time::Instant::now(), std::time::Duration::ZERO);
-                    __expired = true;
+                if ctx.has_fresh_recv_ts() {
+                    let __req_dur = std::time::Duration::from_millis(__req.i_timeout as u64);
+                    let __batch_now = ctx.start_time();
+                    let __new_dl = __batch_now + __req_dur;
+                    if ctx.deadline().map(|__d| __new_dl < __d).unwrap_or(true) {
+                        ctx.set_timeout_at(__batch_now, __req_dur);
+                    }
                 } else {
-                    let __req_dur = std::time::Duration::from_millis(__remaining_ms as u64);
-                    match ctx.remaining() {
-                        Some(__existing) if __existing <= __req_dur => {}
-                        _ => ctx.set_timeout_at(std::time::Instant::now(), __req_dur),
+                    let __now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let __recv_ts = ctx.recv_pkg_ts_mut();
+                    let __elapsed_ms = if __recv_ts > 0 { (__now_ms - __recv_ts).max(0) } else { 0 };
+                    let __remaining_ms = (__req.i_timeout as i64) - __elapsed_ms;
+                    if __remaining_ms <= 0 {
+                        ctx.set_timeout_at(std::time::Instant::now(), std::time::Duration::ZERO);
+                        __expired = true;
+                    } else {
+                        let __req_dur = std::time::Duration::from_millis(__remaining_ms as u64);
+                        match ctx.remaining() {
+                            Some(__existing) if __existing <= __req_dur => {}
+                            _ => ctx.set_timeout_at(std::time::Instant::now(), __req_dur),
+                        }
                     }
                 }
             } else if ctx.is_expired() {

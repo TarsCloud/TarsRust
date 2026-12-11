@@ -54,14 +54,46 @@ enum Preconnected {
 }
 
 /// Apply an optional timeout: `Duration::ZERO` means no deadline.
-async fn optional_timeout<F: Future>(
+///
+/// Optimistically polls `fut` once before allocating/registering a Tokio `Sleep` timer so
+/// synchronously ready non-blocking socket writes/reads bypass the timer wheel completely.
+fn optional_timeout<F: Future>(dur: Duration, fut: F) -> OptimisticTimeout<F> {
+    OptimisticTimeout {
+        dur,
+        fut,
+        sleep: None,
+    }
+}
+
+struct OptimisticTimeout<F> {
     dur: Duration,
     fut: F,
-) -> std::result::Result<F::Output, tokio::time::error::Elapsed> {
-    if dur.is_zero() {
-        Ok(fut.await)
-    } else {
-        tokio::time::timeout(dur, fut).await
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<F: Future> Future for OptimisticTimeout<F> {
+    type Output = std::result::Result<F::Output, ()>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        // SAFETY: `fut` is structurally pinned; `dur` and `sleep` (`Option<Pin<Box<_>>>`) are Unpin.
+        let this = unsafe { self.get_unchecked_mut() };
+        let fut = unsafe { Pin::new_unchecked(&mut this.fut) };
+        if let std::task::Poll::Ready(out) = fut.poll(cx) {
+            return std::task::Poll::Ready(Ok(out));
+        }
+        if this.dur.is_zero() {
+            return std::task::Poll::Pending;
+        }
+        let sleep = this
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(this.dur)));
+        match sleep.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(())),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
     }
 }
 
@@ -197,7 +229,10 @@ impl TarsClient {
         }
 
         self.invoke_num.fetch_add(1, Ordering::AcqRel);
-        self.touch_activity();
+        let is_connected = self.connected.load(Ordering::Acquire);
+        if !is_connected {
+            self.touch_activity();
+        }
 
         let msg = SendMessage {
             data,
@@ -224,8 +259,11 @@ impl TarsClient {
             return Err(e);
         }
 
-        // Wake the loop if it is backing off or idle
-        self.wake_notify.notify_one();
+        // Only wake `wake_notify` if the connection loop is disconnected/backing off;
+        // when connected (or idle-waiting on `send_rx`), enqueueing to `send_tx` wakes it directly.
+        if !is_connected || !self.connected.load(Ordering::Acquire) {
+            self.wake_notify.notify_one();
+        }
         Ok(())
     }
 
