@@ -119,16 +119,14 @@ impl<D: TarsDispatch + 'static> TarsDispatch for FilteredDispatch<D> {
         Box::pin(async move {
             let chain_opt = {
                 let f = filters.read();
-                if f.has_server_filters() {
+                f.cached_server_filter().map(|chain| {
                     let disp_inner = Arc::clone(&inner);
                     let disp_fn: DispatchFn = Arc::new(move |c, _imp, r, _wc| {
                         let d = Arc::clone(&disp_inner);
                         Box::pin(async move { d.dispatch(&c, &r).await })
                     });
-                    Some((f.build_server_filter(Arc::clone(&disp_fn)), disp_fn))
-                } else {
-                    None
-                }
+                    (chain, disp_fn)
+                })
             };
             if let Some((chain, disp_fn)) = chain_opt {
                 let imp: Arc<dyn std::any::Any + Send + Sync> = inner;
@@ -165,13 +163,7 @@ impl<H: ServerProtocolHandler + 'static> FilteredServerHandler<H> {
         }
     }
 
-    fn emit_stat(&self, func_name: &str, packet_type: i8, ret: i32, recv_ts: i64) {
-        if !self.report_stat {
-            return;
-        }
-        let Some(stat) = self.stat_reporter.read().clone() else {
-            return;
-        };
+    fn emit_stat_with(&self, stat: &StatReporter, func_name: &str, packet_type: i8, ret: i32, recv_ts: i64) {
         let cost_ms = (now_unix_ms() - recv_ts).max(0);
         if packet_type == consts::TARS_ONEWAY {
             stat.report_from_server(func_name, "one_way_client", ret, cost_ms);
@@ -180,7 +172,26 @@ impl<H: ServerProtocolHandler + 'static> FilteredServerHandler<H> {
         }
     }
 
-    async fn handle_invoke(&self, ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {
+    fn active_stat_reporter(&self) -> Option<Arc<StatReporter>> {
+        if !self.report_stat {
+            return None;
+        }
+        self.stat_reporter.read().clone()
+    }
+
+    async fn handle_invoke_packet(
+        &self,
+        ctx: &mut Context,
+        pkg: bytes::Bytes,
+    ) -> tars_core::codec::PacketBuf {
+        let cached_chain = self.filters.read().cached_server_filter();
+        let stat_opt = self.active_stat_reporter();
+
+        // Fast path: no server filters and no active StatReporter -> delegate directly zero-copy.
+        if cached_chain.is_none() && stat_opt.is_none() {
+            return self.inner.invoke_packet_bytes(ctx, pkg).await;
+        }
+
         let recv_ts = {
             let ts = ctx.recv_pkg_ts();
             if ts > 0 {
@@ -192,34 +203,36 @@ impl<H: ServerProtocolHandler + 'static> FilteredServerHandler<H> {
             }
         };
 
-        let has_filters = self.filters.read().has_server_filters();
-        if !has_filters {
-            let out = self.inner.invoke(ctx, pkg).await;
-            if self.report_stat {
-                if let Ok(req) = RequestPacket::decode_framed(pkg) {
+        let Some(chain) = cached_chain else {
+            // No filters, but StatReporter is active: run zero-copy inner, then report stat.
+            let out = self.inner.invoke_packet_bytes(ctx, pkg.clone()).await;
+            if let Some(stat) = stat_opt {
+                if let Ok(req) = RequestPacket::decode_framed(&pkg) {
                     let ret = if req.is_oneway() || out.is_empty() {
                         0
                     } else {
-                        ResponsePacket::decode_framed(&out)
+                        ResponsePacket::decode_framed(&out.to_vec())
                             .map(|r| r.i_ret)
                             .unwrap_or(0)
                     };
-                    self.emit_stat(&req.s_func_name, req.c_packet_type, ret, recv_ts);
+                    self.emit_stat_with(&stat, &req.s_func_name, req.c_packet_type, ret, recv_ts);
                 }
             }
             return out;
-        }
+        };
 
-        // Decode request for server filter chain; fall back to inner on non-Tars/invalid frames
-        let req = match RequestPacket::decode_framed(pkg) {
+        // Decode request zero-copy for server filter chain; fall back to inner on non-Tars frames.
+        let req = match RequestPacket::decode_framed_bytes(pkg.clone()) {
             Ok(r) => r,
-            Err(_) => return self.inner.invoke(ctx, pkg).await,
+            Err(_) => return self.inner.invoke_packet_bytes(ctx, pkg).await,
         };
 
         // Short-circuit `tars_ping` before business server filters (matching TarsGo)
         if req.s_func_name == "tars_ping" {
-            let out = self.inner.invoke(ctx, pkg).await;
-            self.emit_stat(&req.s_func_name, req.c_packet_type, 0, recv_ts);
+            let out = self.inner.invoke_packet_bytes(ctx, pkg).await;
+            if let Some(stat) = stat_opt {
+                self.emit_stat_with(&stat, &req.s_func_name, req.c_packet_type, 0, recv_ts);
+            }
             return out;
         }
 
@@ -239,14 +252,14 @@ impl<H: ServerProtocolHandler + 'static> FilteredServerHandler<H> {
         ctx.set_req_context(req.context.clone());
 
         let inner = Arc::clone(&self.inner);
-        let original_pkg = pkg.to_vec();
+        let original_pkg = pkg;
         let original_req = req.clone();
         let dispatch_fn: DispatchFn = Arc::new(move |mut c, _imp, r, _wc| {
             let inner = Arc::clone(&inner);
             let orig_pkg = original_pkg.clone();
             let orig_req = original_req.clone();
             Box::pin(async move {
-                // Re-encode if a pre-filter mutated the RequestPacket; otherwise reuse original bytes
+                // Re-encode if a pre-filter mutated the RequestPacket; otherwise reuse original Bytes
                 let wire_pkg = if r.s_func_name == orig_req.s_func_name
                     && r.s_buffer == orig_req.s_buffer
                     && r.context == orig_req.context
@@ -255,11 +268,11 @@ impl<H: ServerProtocolHandler + 'static> FilteredServerHandler<H> {
                 {
                     orig_pkg
                 } else {
-                    r.encode()?
+                    bytes::Bytes::from(r.encode()?)
                 };
 
-                let resp_bytes = inner.invoke(&mut c, &wire_pkg).await;
-                if r.is_oneway() || resp_bytes.is_empty() {
+                let resp_pkt = inner.invoke_packet_bytes(&mut c, wire_pkg).await;
+                if r.is_oneway() || resp_pkt.is_empty() {
                     return Ok(ResponsePacket::success(r.i_request_id, Vec::new()).with_meta(
                         r.i_version,
                         r.c_packet_type,
@@ -269,6 +282,7 @@ impl<H: ServerProtocolHandler + 'static> FilteredServerHandler<H> {
                     ));
                 }
 
+                let resp_bytes = resp_pkt.to_vec();
                 // Decode either TARS v1 ResponsePacket or TUP v3 RequestPacket-framed response
                 if r.i_version == consts::TUP_VERSION {
                     if let Ok(tup_req) = RequestPacket::decode_framed(&resp_bytes) {
@@ -288,11 +302,6 @@ impl<H: ServerProtocolHandler + 'static> FilteredServerHandler<H> {
                     .or_else(|_| ResponsePacket::decode(&resp_bytes))
             })
         });
-
-        let chain = {
-            let f = self.filters.read();
-            f.build_server_filter(Arc::clone(&dispatch_fn))
-        };
 
         let imp: Arc<dyn std::any::Any + Send + Sync> = self.inner.clone();
         let res = chain(ctx.clone(), dispatch_fn, imp, req.clone(), true).await;
@@ -319,12 +328,14 @@ impl<H: ServerProtocolHandler + 'static> FilteredServerHandler<H> {
             res_context,
         );
 
-        self.emit_stat(&req.s_func_name, req.c_packet_type, rsp.i_ret, recv_ts);
+        if let Some(stat) = stat_opt {
+            self.emit_stat_with(&stat, &req.s_func_name, req.c_packet_type, rsp.i_ret, recv_ts);
+        }
 
         if req.is_oneway() {
-            return Vec::new();
+            return tars_core::codec::PacketBuf::empty();
         }
-        rsp.encode_auto().unwrap_or_default()
+        tars_core::codec::PacketBuf::from(rsp.encode_auto().unwrap_or_default())
     }
 }
 
@@ -344,7 +355,56 @@ impl<H: ServerProtocolHandler + 'static> ServerProtocolHandler for FilteredServe
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(self.handle_invoke(ctx, pkg))
+        let pkg_bytes = bytes::Bytes::copy_from_slice(pkg);
+        Box::pin(async move { self.handle_invoke_packet(ctx, pkg_bytes).await.to_vec() })
+    }
+
+    fn invoke_packet<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        ctx: &'life1 mut Context,
+        pkg: &'life2 [u8],
+    ) -> Pin<Box<dyn Future<Output = tars_core::codec::PacketBuf> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        if !self.filters.read().has_server_filters() && self.active_stat_reporter().is_none() {
+            return self.inner.invoke_packet(ctx, pkg);
+        }
+        let pkg_bytes = bytes::Bytes::copy_from_slice(pkg);
+        Box::pin(self.handle_invoke_packet(ctx, pkg_bytes))
+    }
+
+    fn invoke_packet_bytes<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        ctx: &'life1 mut Context,
+        pkg: bytes::Bytes,
+    ) -> Pin<Box<dyn Future<Output = tars_core::codec::PacketBuf> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        if !self.filters.read().has_server_filters() && self.active_stat_reporter().is_none() {
+            return self.inner.invoke_packet_bytes(ctx, pkg);
+        }
+        Box::pin(self.handle_invoke_packet(ctx, pkg))
+    }
+
+    fn invoke_packet_owned(
+        self: Arc<Self>,
+        mut ctx: Context,
+        pkg: bytes::Bytes,
+    ) -> Pin<Box<dyn Future<Output = (Context, tars_core::codec::PacketBuf)> + Send>> {
+        if !self.filters.read().has_server_filters() && self.active_stat_reporter().is_none() {
+            return Arc::clone(&self.inner).invoke_packet_owned(ctx, pkg);
+        }
+        Box::pin(async move {
+            let resp = self.handle_invoke_packet(&mut ctx, pkg).await;
+            (ctx, resp)
+        })
     }
 
     fn invoke_timeout(&self, pkg: &[u8]) -> Vec<u8> {

@@ -13,8 +13,9 @@
 //!     with `handle_timeout` and deliver their response back through the connection's `mpsc`
 //!     channel so slow requests never block subsequent frames on the same connection.
 
-use std::collections::HashMap;
-use std::future::Future;
+use std::collections::{HashMap, VecDeque};
+use std::future::{poll_fn, Future};
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -43,6 +44,142 @@ use crate::filter::now_unix_ms;
 const UDP_BUF_SIZE: usize = 65535;
 /// Maximum buffered inline response bytes before flushing `write_vectored`
 const MAX_INLINE_BATCH_BYTES: usize = 128 * 1024;
+/// Maximum queued outbound bytes per connection before applying read backpressure (4 MiB)
+const MAX_CONN_WRITE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum `IoSlice` segments per `poll_write_vectored` syscall
+const MAX_IOV_BATCH: usize = 64;
+
+/// Non-blocking scatter-gather drain of `queue` into `writer`.
+///
+/// Loops writing while `writer` accepts bytes without blocking:
+/// - Returns `Poll::Ready(Ok(wrote_bytes))` when `queue` is completely drained OR when
+///   `stop_below_watermark` is `true` and `pending_bytes` dropped below `MAX_CONN_WRITE_BYTES`
+///   after making progress (allowing the caller to immediately resume reading).
+/// - Returns `Poll::Pending` when `writer` returns `Poll::Pending` with bytes still queued
+///   (having already advanced `queue` and `pending_bytes` for any partial write).
+fn poll_write_packet_queue<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    queue: &mut VecDeque<PacketBuf>,
+    pending_bytes: &mut usize,
+    stop_below_watermark: bool,
+    cx: &mut std::task::Context<'_>,
+) -> Poll<std::io::Result<usize>> {
+    let mut total_written = 0usize;
+
+    while !queue.is_empty() {
+        while queue.front().is_some_and(PacketBuf::is_empty) {
+            queue.pop_front();
+        }
+        if queue.is_empty() {
+            break;
+        }
+
+        // Fast single-buffer path when only 1 contiguous packet is queued
+        let poll_res = if queue.len() == 1 {
+            match queue.front() {
+                Some(PacketBuf::Inline { buf, pos, len }) => {
+                    Pin::new(&mut *writer).poll_write(cx, &buf[*pos as usize..*len as usize])
+                }
+                Some(PacketBuf::Single(b)) => Pin::new(&mut *writer).poll_write(cx, b),
+                _ => {
+                    let mut slices = [IoSlice::new(&[]); MAX_IOV_BATCH];
+                    let n = fill_iov_slices(queue, &mut slices);
+                    Pin::new(&mut *writer).poll_write_vectored(cx, &slices[..n])
+                }
+            }
+        } else {
+            let mut slices = [IoSlice::new(&[]); MAX_IOV_BATCH];
+            let n = fill_iov_slices(queue, &mut slices);
+            Pin::new(&mut *writer).poll_write_vectored(cx, &slices[..n])
+        };
+
+        match poll_res {
+            Poll::Ready(Ok(0)) => {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write packet queue to transport",
+                )));
+            }
+            Poll::Ready(Ok(written)) => {
+                total_written += written;
+                *pending_bytes = pending_bytes.saturating_sub(written);
+                let mut remaining = written;
+                while remaining > 0 {
+                    let Some(front) = queue.front_mut() else {
+                        break;
+                    };
+                    let avail = front.len();
+                    if remaining >= avail {
+                        remaining -= avail;
+                        queue.pop_front();
+                    } else {
+                        front.advance(remaining);
+                        remaining = 0;
+                    }
+                }
+            }
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if stop_below_watermark
+                    && total_written > 0
+                    && *pending_bytes < MAX_CONN_WRITE_BYTES
+                {
+                    return Poll::Ready(Ok(total_written));
+                }
+                return Poll::Pending;
+            }
+        }
+    }
+
+    Poll::Ready(Ok(total_written))
+}
+
+#[inline]
+fn fill_iov_slices<'a>(
+    queue: &'a VecDeque<PacketBuf>,
+    slices: &mut [IoSlice<'a>; MAX_IOV_BATCH],
+) -> usize {
+    let mut n = 0usize;
+    for pkt in queue.iter() {
+        let needed = pkt.segment_count();
+        if needed == 0 {
+            continue;
+        }
+        if n + needed > MAX_IOV_BATCH && n > 0 {
+            break;
+        }
+        match pkt {
+            PacketBuf::Inline { buf, pos, len } => {
+                let s = &buf[*pos as usize..*len as usize];
+                if !s.is_empty() {
+                    slices[n] = IoSlice::new(s);
+                    n += 1;
+                }
+            }
+            PacketBuf::Single(b) => {
+                if !b.is_empty() {
+                    slices[n] = IoSlice::new(b);
+                    n += 1;
+                }
+            }
+            PacketBuf::Composite { head, body, tail } => {
+                if !head.is_empty() {
+                    slices[n] = IoSlice::new(head);
+                    n += 1;
+                }
+                if !body.is_empty() {
+                    slices[n] = IoSlice::new(body);
+                    n += 1;
+                }
+                if !tail.is_empty() {
+                    slices[n] = IoSlice::new(tail);
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
 
 /// Safe zero-cost no-op `Waker` used for optimistic single synchronous inline polling.
 /// If a future returns `Poll::Pending`, it is immediately promoted to `tokio::spawn` whose
@@ -103,12 +240,16 @@ impl Drop for ConnGuard {
 struct InvokeGuard {
     server: Arc<TarsServer>,
     conn_in_flight: Option<Arc<AtomicI32>>,
+    async_done_notify: Option<Arc<Notify>>,
 }
 
 impl Drop for InvokeGuard {
     fn drop(&mut self) {
         if let Some(ref c) = self.conn_in_flight {
             c.fetch_sub(1, Ordering::AcqRel);
+        }
+        if let Some(ref n) = self.async_done_notify {
+            n.notify_one();
         }
         self.server.num_invoke.fetch_sub(1, Ordering::AcqRel);
     }
@@ -272,6 +413,7 @@ impl TarsServer {
                         let _guard = InvokeGuard {
                             server: Arc::clone(&server),
                             conn_in_flight: None,
+                            async_done_notify: None,
                         };
 
                         let client_ip: Arc<str> = Arc::from(peer_addr.ip().to_string());
@@ -469,8 +611,21 @@ impl TarsServer {
         let client_ip: Arc<str> = Arc::from(addr.ip().to_string());
         let client_port = addr.port();
         let mut accumulated = BytesMut::with_capacity(65536);
-        let mut inline_batch: Vec<PacketBuf> = Vec::with_capacity(MAX_PACKET_BATCH);
+        let mut pending_writes: VecDeque<PacketBuf> = VecDeque::with_capacity(MAX_PACKET_BATCH);
+        let mut pending_write_bytes: usize = 0;
         let mut reusable_ctx: Option<Context> = None;
+
+        // Per-connection async task concurrency cap (aligned with `queue_cap`).
+        let max_async_in_flight = (queue_cap.min(i32::MAX as usize)) as i32;
+        let mut parse_paused_for_async = false;
+        let async_done_notify = Arc::new(Notify::new());
+
+        // Timestamp of the oldest unparsed bytes currently in `accumulated`.
+        // Cleared whenever `accumulated` becomes empty; `ts_is_fresh` is cleared on any
+        // yield/await or >=1ms elapsed within a multi-frame burst so expired requests are
+        // accurately rejected with TARS_SERVER_QUEUE_TIMEOUT (-6).
+        let mut acc_recv_ts: Option<(Instant, i64)> = None;
+        let mut ts_is_fresh = false;
 
         let last_activity_ms = Arc::new(AtomicU64::new(
             self.epoch.elapsed().as_millis() as u64,
@@ -491,58 +646,331 @@ impl TarsServer {
             Some(Box::pin(tokio::time::sleep(read_timeout)))
         };
 
-        let send_close_once = |tx: &mpsc::Sender<PacketBuf>, batch: &mut Vec<PacketBuf>| {
+        // Armed only while `pending_writes` is non-empty and `!write_timeout.is_zero()`.
+        let mut write_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+
+        let send_close_once = |queue: &mut VecDeque<PacketBuf>, bytes: &mut usize| {
             if !close_sent.swap(true, Ordering::AcqRel) {
                 let close_msg = self.protocol.get_close_msg();
                 if !close_msg.is_empty() {
-                    let pkt = PacketBuf::from(close_msg);
-                    batch.push(pkt);
+                    *bytes += close_msg.len();
+                    queue.push_back(PacketBuf::from(close_msg));
                 }
             }
-            let _ = tx;
         };
 
         let read_result: Result<()> = 'conn_loop: loop {
             if self.closed.load(Ordering::Acquire) {
-                send_close_once(&resp_tx, &mut inline_batch);
+                send_close_once(&mut pending_writes, &mut pending_write_bytes);
                 break 'conn_loop Ok(());
             }
 
-            if accumulated.capacity() - accumulated.len() < 16384 {
+            // Re-evaluate async backpressure before deciding whether to parse or read
+            if parse_paused_for_async && conn_in_flight.load(Ordering::Acquire) < max_async_in_flight
+            {
+                parse_paused_for_async = false;
+            }
+
+            // Parse any complete frames in `accumulated` whenever neither write nor async
+            // backpressure is active (covers both newly read data and resumed backlog).
+            if !accumulated.is_empty()
+                && !parse_paused_for_async
+                && pending_write_bytes < MAX_CONN_WRITE_BYTES
+            {
+                let (batch_now, batch_unix_ms) = match acc_recv_ts {
+                    Some(ts) => ts,
+                    None => {
+                        let ts = (Instant::now(), now_unix_ms());
+                        acc_recv_ts = Some(ts);
+                        ts_is_fresh = true;
+                        ts
+                    }
+                };
+                let mut touched_invoke = false;
+                let mut frames_in_batch = 0usize;
+                let mut batch_out_bytes = 0usize;
+
+                loop {
+                    // Enforce per-connection async concurrency cap before parsing/invoking next frame
+                    if conn_in_flight.load(Ordering::Acquire) >= max_async_in_flight {
+                        parse_paused_for_async = true;
+                        break;
+                    }
+
+                    let (pkg_len, status) = self.protocol.parse_package(&accumulated);
+                    match status {
+                        PackageStatus::Full => {
+                            let pkg = accumulated.split_to(pkg_len).freeze();
+
+                            // Enforce global max_invoke only when > 0 (0 = unlimited)
+                            let inline_guard = if max_invoke > 0 {
+                                let prev = self.num_invoke.fetch_add(1, Ordering::AcqRel);
+                                if prev >= max_invoke {
+                                    self.num_invoke.fetch_sub(1, Ordering::AcqRel);
+                                    warn!(
+                                        "Max invoke limit ({}) reached, sending OVERLOAD to {}",
+                                        max_invoke, addr
+                                    );
+                                    let overload = self.protocol.invoke_overload(&pkg);
+                                    if !overload.is_empty() {
+                                        let len = overload.len();
+                                        pending_write_bytes += len;
+                                        batch_out_bytes += len;
+                                        pending_writes.push_back(PacketBuf::from(overload));
+                                    }
+                                    frames_in_batch += 1;
+                                    if frames_in_batch >= MAX_PACKET_BATCH
+                                        || batch_out_bytes >= MAX_INLINE_BATCH_BYTES
+                                        || pending_write_bytes >= MAX_CONN_WRITE_BYTES
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                Some(InlineInvokeGuard(&self.num_invoke))
+                            } else {
+                                None
+                            };
+
+                            if !touched_invoke {
+                                self.touch_last_invoke(batch_now);
+                                touched_invoke = true;
+                            }
+
+                            // Re-check freshness if >0 frames already ran in this burst so slow
+                            // inline handlers cannot hide elapsed wall-clock time from later frames.
+                            if ts_is_fresh
+                                && frames_in_batch > 0
+                                && batch_now.elapsed() >= Duration::from_millis(1)
+                            {
+                                ts_is_fresh = false;
+                            }
+
+                            let mut ctx = match reusable_ctx.take() {
+                                Some(mut c) => {
+                                    c.reset_for_server(
+                                        &client_ip,
+                                        client_port,
+                                        batch_unix_ms,
+                                        batch_now,
+                                    );
+                                    c
+                                }
+                                None => Context::new_server(
+                                    Arc::clone(&client_ip),
+                                    client_port,
+                                    batch_unix_ms,
+                                    batch_now,
+                                ),
+                            };
+                            if !ts_is_fresh {
+                                ctx.clear_fresh_recv_ts();
+                            }
+
+                            let pkg_for_timeout = if handle_timeout.is_zero() {
+                                None
+                            } else {
+                                Some(pkg.clone())
+                            };
+
+                            let mut fut =
+                                Arc::clone(&self.protocol).invoke_packet_owned(ctx, pkg);
+                            let mut poll_cx = std::task::Context::from_waker(noop_waker());
+
+                            match fut.as_mut().poll(&mut poll_cx) {
+                                Poll::Ready((mut done_ctx, response)) => {
+                                    // Fast path: 0 tokio::spawn, 0 mpsc, 0 timer wheel!
+                                    drop(inline_guard);
+                                    if done_ctx.packet_type_mut() != consts::TARS_ONEWAY
+                                        && !response.is_empty()
+                                    {
+                                        let len = response.len();
+                                        pending_write_bytes += len;
+                                        batch_out_bytes += len;
+                                        pending_writes.push_back(response);
+                                    }
+                                    reusable_ctx = Some(done_ctx);
+                                }
+                                Poll::Pending => {
+                                    // Slow / async path: promote to tokio::spawn under conn_in_flight cap
+                                    if let Some(g) = inline_guard {
+                                        std::mem::forget(g);
+                                    } else {
+                                        self.num_invoke.fetch_add(1, Ordering::AcqRel);
+                                    }
+                                    conn_in_flight.fetch_add(1, Ordering::AcqRel);
+
+                                    let server = Arc::clone(&self);
+                                    let tx = resp_tx.clone();
+                                    let cif = Arc::clone(&conn_in_flight);
+                                    let adn = Arc::clone(&async_done_notify);
+                                    let la = Arc::clone(&last_activity_ms);
+                                    let epoch = self.epoch;
+                                    tokio::spawn(async move {
+                                        let _guard = InvokeGuard {
+                                            server: Arc::clone(&server),
+                                            conn_in_flight: Some(cif),
+                                            async_done_notify: Some(adn),
+                                        };
+                                        let (mut done_ctx, response) =
+                                            match optional_timeout(handle_timeout, fut).await {
+                                                Ok((c, r)) => (c, r),
+                                                Err(_) => {
+                                                    let c = Context::new();
+                                                    let raw =
+                                                        pkg_for_timeout.as_deref().unwrap_or(&[]);
+                                                    let r = PacketBuf::from(
+                                                        server.protocol.invoke_timeout(raw),
+                                                    );
+                                                    (c, r)
+                                                }
+                                            };
+                                        touch_atomic_ms(&la, epoch, Instant::now());
+                                        if done_ctx.packet_type_mut() != consts::TARS_ONEWAY
+                                            && !response.is_empty()
+                                        {
+                                            let _ = tx.send(response).await;
+                                        }
+                                    });
+                                }
+                            }
+
+                            frames_in_batch += 1;
+                            if frames_in_batch >= MAX_PACKET_BATCH
+                                || batch_out_bytes >= MAX_INLINE_BATCH_BYTES
+                                || pending_write_bytes >= MAX_CONN_WRITE_BYTES
+                            {
+                                break;
+                            }
+                        }
+                        PackageStatus::Less => break,
+                        PackageStatus::Error => {
+                            error!("Package parse error from {}", addr);
+                            break 'conn_loop Err(TarsError::Protocol(
+                                "package parse error".into(),
+                            ));
+                        }
+                    }
+                }
+
+                if accumulated.is_empty() {
+                    acc_recv_ts = None;
+                    ts_is_fresh = false;
+                }
+
+                // Coalesce any ready slow-task responses into the same `writev` syscall
+                while pending_writes.len() < MAX_PACKET_BATCH
+                    && pending_write_bytes < MAX_CONN_WRITE_BYTES
+                {
+                    match resp_rx.try_recv() {
+                        Ok(next) => {
+                            pending_write_bytes += next.len();
+                            pending_writes.push_back(next);
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                // Optimistic non-blocking flush: drains in 1 `writev` on the 99.99% fast path
+                // without ever blocking `read_half` when the socket send buffer is full!
+                if !pending_writes.is_empty() {
+                    let mut noop_cx = std::task::Context::from_waker(noop_waker());
+                    match poll_write_packet_queue(
+                        &mut write_half,
+                        &mut pending_writes,
+                        &mut pending_write_bytes,
+                        false,
+                        &mut noop_cx,
+                    ) {
+                        Poll::Ready(Ok(_)) => {
+                            if pending_writes.is_empty() {
+                                write_sleep = None;
+                            }
+                        }
+                        Poll::Ready(Err(e)) => {
+                            debug!("Write I/O error to {}: {}", addr, e);
+                            break 'conn_loop Ok(());
+                        }
+                        Poll::Pending => {
+                            if write_sleep.is_none() && !write_timeout.is_zero() {
+                                write_sleep = Some(Box::pin(tokio::time::sleep(write_timeout)));
+                            }
+                        }
+                    }
+                }
+
+                // If more complete frames remain in `accumulated` and we are not backpressured,
+                // continue parsing immediately (clearing `ts_is_fresh` if >=1ms elapsed).
+                if !accumulated.is_empty()
+                    && !parse_paused_for_async
+                    && pending_write_bytes < MAX_CONN_WRITE_BYTES
+                {
+                    let (_, status) = self.protocol.parse_package(&accumulated);
+                    if status != PackageStatus::Less {
+                        if ts_is_fresh && batch_now.elapsed() >= Duration::from_millis(1) {
+                            ts_is_fresh = false;
+                        }
+                        continue 'conn_loop;
+                    }
+                }
+            }
+
+            let write_active = !pending_writes.is_empty();
+            let write_backpressure = pending_write_bytes >= MAX_CONN_WRITE_BYTES;
+            let read_allowed = !write_backpressure && !parse_paused_for_async;
+
+            if read_allowed && accumulated.capacity() - accumulated.len() < 16384 {
                 accumulated.reserve(65536);
             }
 
-            if let Some(ref mut rs) = read_sleep {
-                rs.as_mut().reset(tokio::time::Instant::now() + read_timeout);
+            if read_allowed {
+                if let Some(ref mut rs) = read_sleep {
+                    rs.as_mut().reset(tokio::time::Instant::now() + read_timeout);
+                }
             }
 
             enum ConnEvent {
                 Shutdown,
+                WriteProgress(std::io::Result<usize>),
+                WriteTimeout,
                 Read(std::io::Result<usize>),
                 ReadTimeout,
-                SlowResponseReady,
+                SlowResponseReady(PacketBuf),
                 SlowResponseClosed,
+                AsyncSlotFreed,
                 IdleTick,
             }
 
             let event = tokio::select! {
                 biased;
                 _ = self.shutdown_notify.notified() => ConnEvent::Shutdown,
-                res = read_half.read_buf(&mut accumulated) => ConnEvent::Read(res),
-                maybe_rsp = resp_rx.recv() => match maybe_rsp {
-                    Some(first) => {
-                        inline_batch.clear();
-                        inline_batch.push(first);
-                        ConnEvent::SlowResponseReady
-                    }
+                res = poll_fn(|cx| {
+                    poll_write_packet_queue(
+                        &mut write_half,
+                        &mut pending_writes,
+                        &mut pending_write_bytes,
+                        write_backpressure,
+                        cx,
+                    )
+                }), if write_active => ConnEvent::WriteProgress(res),
+                maybe_rsp = resp_rx.recv(), if !write_backpressure => match maybe_rsp {
+                    Some(first) => ConnEvent::SlowResponseReady(first),
                     None => ConnEvent::SlowResponseClosed,
                 },
+                _ = async_done_notify.notified(), if parse_paused_for_async => ConnEvent::AsyncSlotFreed,
+                res = read_half.read_buf(&mut accumulated), if read_allowed => ConnEvent::Read(res),
+                _ = async {
+                    match write_sleep.as_mut() {
+                        Some(s) => s.as_mut().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                }, if write_active => ConnEvent::WriteTimeout,
                 _ = async {
                     match read_sleep.as_mut() {
                         Some(s) => s.as_mut().await,
                         None => std::future::pending::<()>().await,
                     }
-                } => ConnEvent::ReadTimeout,
+                }, if read_allowed => ConnEvent::ReadTimeout,
                 _ = async {
                     match idle_sleep.as_mut() {
                         Some(s) => s.as_mut().await,
@@ -551,42 +979,81 @@ impl TarsServer {
                 } => ConnEvent::IdleTick,
             };
 
+            // Any `select!` yield means wall-clock time may have passed for buffered frames
+            if !accumulated.is_empty() {
+                ts_is_fresh = false;
+            }
+
             match event {
                 ConnEvent::Shutdown => {
-                    send_close_once(&resp_tx, &mut inline_batch);
+                    send_close_once(&mut pending_writes, &mut pending_write_bytes);
                     break 'conn_loop Ok(());
                 }
-                ConnEvent::SlowResponseReady => {
-                    while inline_batch.len() < MAX_PACKET_BATCH {
+                ConnEvent::WriteProgress(Ok(wrote)) => {
+                    if pending_writes.is_empty() {
+                        write_sleep = None;
+                    } else if wrote > 0 {
+                        if let Some(ref mut ws) = write_sleep {
+                            ws.as_mut().reset(tokio::time::Instant::now() + write_timeout);
+                        }
+                    }
+                }
+                ConnEvent::WriteProgress(Err(e)) => {
+                    debug!("Write I/O error to {}: {}", addr, e);
+                    break 'conn_loop Ok(());
+                }
+                ConnEvent::WriteTimeout => {
+                    warn!("Write timeout to {}, closing connection", addr);
+                    break 'conn_loop Ok(());
+                }
+                ConnEvent::SlowResponseReady(first) => {
+                    pending_write_bytes += first.len();
+                    pending_writes.push_back(first);
+                    while pending_writes.len() < MAX_PACKET_BATCH
+                        && pending_write_bytes < MAX_CONN_WRITE_BYTES
+                    {
                         match resp_rx.try_recv() {
-                            Ok(next) => inline_batch.push(next),
+                            Ok(next) => {
+                                pending_write_bytes += next.len();
+                                pending_writes.push_back(next);
+                            }
                             Err(_) => break,
                         }
                     }
-                    match optional_timeout(
-                        write_timeout,
-                        write_packet_batch(&mut write_half, &mut inline_batch),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
+                    let mut noop_cx = std::task::Context::from_waker(noop_waker());
+                    match poll_write_packet_queue(
+                        &mut write_half,
+                        &mut pending_writes,
+                        &mut pending_write_bytes,
+                        false,
+                        &mut noop_cx,
+                    ) {
+                        Poll::Ready(Ok(_)) => {
+                            if pending_writes.is_empty() {
+                                write_sleep = None;
+                            }
+                        }
+                        Poll::Ready(Err(e)) => {
                             debug!("Write I/O error to {}: {}", addr, e);
                             break 'conn_loop Ok(());
                         }
-                        Err(_) => {
-                            warn!("Write timeout to {}, closing connection", addr);
-                            break 'conn_loop Ok(());
+                        Poll::Pending => {
+                            if write_sleep.is_none() && !write_timeout.is_zero() {
+                                write_sleep = Some(Box::pin(tokio::time::sleep(write_timeout)));
+                            }
                         }
                     }
-                    inline_batch.clear();
                 }
                 ConnEvent::SlowResponseClosed => {
                     break 'conn_loop Ok(());
                 }
+                ConnEvent::AsyncSlotFreed => {
+                    // Loop top re-checks `conn_in_flight < max_async_in_flight` and resumes parsing
+                }
                 ConnEvent::IdleTick => {
                     let elapsed = elapsed_since_atomic_ms(&last_activity_ms, self.epoch);
                     if accumulated.is_empty()
+                        && pending_writes.is_empty()
                         && conn_in_flight.load(Ordering::Acquire) == 0
                         && elapsed >= idle_timeout
                     {
@@ -607,6 +1074,7 @@ impl TarsServer {
                 ConnEvent::ReadTimeout => {
                     if !idle_timeout.is_zero()
                         && accumulated.is_empty()
+                        && pending_writes.is_empty()
                         && conn_in_flight.load(Ordering::Acquire) == 0
                         && elapsed_since_atomic_ms(&last_activity_ms, self.epoch) >= idle_timeout
                     {
@@ -619,194 +1087,11 @@ impl TarsServer {
                     break 'conn_loop Ok(());
                 }
                 ConnEvent::Read(Ok(_n)) => {
-                    let batch_now = Instant::now();
-                    let batch_unix_ms = now_unix_ms();
-                    touch_atomic_ms(&last_activity_ms, self.epoch, batch_now);
-                    let mut touched_invoke = false;
-
-                    // Parse complete frames in bounded batches so large pipelined bursts flush
-                    // regularly via `write_vectored` without inflating tail latency.
-                    'parse_batches: loop {
-                        inline_batch.clear();
-                        let mut inline_batch_bytes = 0usize;
-                        let mut hit_batch_limit = false;
-
-                        loop {
-                            let (pkg_len, status) = self.protocol.parse_package(&accumulated);
-                            match status {
-                                PackageStatus::Full => {
-                                    let pkg = accumulated.split_to(pkg_len).freeze();
-
-                                    // Enforce max_invoke only when > 0 (0 = unlimited)
-                                    let inline_guard = if max_invoke > 0 {
-                                        let prev = self.num_invoke.fetch_add(1, Ordering::AcqRel);
-                                        if prev >= max_invoke {
-                                            self.num_invoke.fetch_sub(1, Ordering::AcqRel);
-                                            warn!(
-                                                "Max invoke limit ({}) reached, sending OVERLOAD to {}",
-                                                max_invoke, addr
-                                            );
-                                            let overload = self.protocol.invoke_overload(&pkg);
-                                            if !overload.is_empty() {
-                                                inline_batch_bytes += overload.len();
-                                                inline_batch.push(PacketBuf::from(overload));
-                                            }
-                                            if inline_batch.len() >= MAX_PACKET_BATCH
-                                                || inline_batch_bytes >= MAX_INLINE_BATCH_BYTES
-                                            {
-                                                hit_batch_limit = true;
-                                                break;
-                                            }
-                                            continue;
-                                        }
-                                        Some(InlineInvokeGuard(&self.num_invoke))
-                                    } else {
-                                        None
-                                    };
-
-                                    if !touched_invoke {
-                                        self.touch_last_invoke(batch_now);
-                                        touched_invoke = true;
-                                    }
-
-                                    let ctx = match reusable_ctx.take() {
-                                        Some(mut c) => {
-                                            c.reset_for_server(
-                                                &client_ip,
-                                                client_port,
-                                                batch_unix_ms,
-                                                batch_now,
-                                            );
-                                            c
-                                        }
-                                        None => Context::new_server(
-                                            Arc::clone(&client_ip),
-                                            client_port,
-                                            batch_unix_ms,
-                                            batch_now,
-                                        ),
-                                    };
-
-                                    // Keep an O(1) Bytes refcount clone only if handle_timeout > 0
-                                    // needs `pkg` to synthesize a timeout response on Pending timeout.
-                                    let pkg_for_timeout = if handle_timeout.is_zero() {
-                                        None
-                                    } else {
-                                        Some(pkg.clone())
-                                    };
-
-                                    let mut fut =
-                                        Arc::clone(&self.protocol).invoke_packet_owned(ctx, pkg);
-                                    let mut poll_cx = std::task::Context::from_waker(noop_waker());
-
-                                    match fut.as_mut().poll(&mut poll_cx) {
-                                        Poll::Ready((mut done_ctx, response)) => {
-                                            // Fast path: 0 tokio::spawn, 0 mpsc, 0 timer wheel!
-                                            drop(inline_guard);
-                                            if done_ctx.packet_type_mut() != consts::TARS_ONEWAY
-                                                && !response.is_empty()
-                                            {
-                                                inline_batch_bytes += response.len();
-                                                inline_batch.push(response);
-                                            }
-                                            reusable_ctx = Some(done_ctx);
-                                        }
-                                        Poll::Pending => {
-                                            // Slow / async path: seamlessly promote to tokio::spawn
-                                            if let Some(g) = inline_guard {
-                                                // Transfer the already-incremented `num_invoke` into InvokeGuard
-                                                std::mem::forget(g);
-                                            } else {
-                                                self.num_invoke.fetch_add(1, Ordering::AcqRel);
-                                            }
-                                            conn_in_flight.fetch_add(1, Ordering::AcqRel);
-
-                                            let server = Arc::clone(&self);
-                                            let tx = resp_tx.clone();
-                                            let cif = Arc::clone(&conn_in_flight);
-                                            let la = Arc::clone(&last_activity_ms);
-                                            let epoch = self.epoch;
-                                            tokio::spawn(async move {
-                                                let _guard = InvokeGuard {
-                                                    server: Arc::clone(&server),
-                                                    conn_in_flight: Some(cif),
-                                                };
-                                                let (mut done_ctx, response) =
-                                                    match optional_timeout(handle_timeout, fut)
-                                                        .await
-                                                    {
-                                                        Ok((c, r)) => (c, r),
-                                                        Err(_) => {
-                                                            let c = Context::new();
-                                                            let raw = pkg_for_timeout
-                                                                .as_deref()
-                                                                .unwrap_or(&[]);
-                                                            let r = PacketBuf::from(
-                                                                server
-                                                                    .protocol
-                                                                    .invoke_timeout(raw),
-                                                            );
-                                                            (c, r)
-                                                        }
-                                                    };
-                                                touch_atomic_ms(&la, epoch, Instant::now());
-                                                if done_ctx.packet_type_mut() != consts::TARS_ONEWAY
-                                                    && !response.is_empty()
-                                                {
-                                                    let _ = tx.send(response).await;
-                                                }
-                                            });
-                                        }
-                                    }
-
-                                    if inline_batch.len() >= MAX_PACKET_BATCH
-                                        || inline_batch_bytes >= MAX_INLINE_BATCH_BYTES
-                                    {
-                                        hit_batch_limit = true;
-                                        break;
-                                    }
-                                }
-                                PackageStatus::Less => break,
-                                PackageStatus::Error => {
-                                    error!("Package parse error from {}", addr);
-                                    break 'conn_loop Err(TarsError::Protocol(
-                                        "package parse error".into(),
-                                    ));
-                                }
-                            }
-                        }
-
-                        // Coalesce any ready slow-task responses into the same `writev` syscall
-                        while inline_batch.len() < MAX_PACKET_BATCH {
-                            match resp_rx.try_recv() {
-                                Ok(next) => inline_batch.push(next),
-                                Err(_) => break,
-                            }
-                        }
-
-                        if !inline_batch.is_empty() {
-                            match optional_timeout(
-                                write_timeout,
-                                write_packet_batch(&mut write_half, &mut inline_batch),
-                            )
-                            .await
-                            {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => {
-                                    debug!("Write I/O error to {}: {}", addr, e);
-                                    break 'conn_loop Ok(());
-                                }
-                                Err(_) => {
-                                    warn!("Write timeout to {}, closing connection", addr);
-                                    break 'conn_loop Ok(());
-                                }
-                            }
-                            inline_batch.clear();
-                        }
-
-                        if !hit_batch_limit {
-                            break 'parse_batches;
-                        }
+                    let now = Instant::now();
+                    touch_atomic_ms(&last_activity_ms, self.epoch, now);
+                    if acc_recv_ts.is_none() {
+                        acc_recv_ts = Some((now, now_unix_ms()));
+                        ts_is_fresh = true;
                     }
                 }
                 ConnEvent::Read(Err(e)) => {
@@ -817,32 +1102,40 @@ impl TarsServer {
         };
 
         // Remove from active connection registry and drop our sender; drain any pending
-        // `_reconnect_` frame and slow-task responses before shutting down `write_half`.
+        // `_reconnect_` frame, queued writes, and slow-task responses before shutting down.
         self.active_conns.lock().remove(&conn_id);
         drop(resp_tx);
 
         let drain_timeout = self.config.gracedown_timeout;
         let _ = optional_timeout(drain_timeout, async {
-            if !inline_batch.is_empty() {
-                if write_packet_batch(&mut write_half, &mut inline_batch)
-                    .await
-                    .is_err()
+            if !pending_writes.is_empty() {
+                if poll_fn(|cx| {
+                    poll_write_packet_queue(
+                        &mut write_half,
+                        &mut pending_writes,
+                        &mut pending_write_bytes,
+                        false,
+                        cx,
+                    )
+                })
+                .await
+                .is_err()
                 {
                     let _ = write_half.shutdown().await;
                     return;
                 }
-                inline_batch.clear();
             }
+            let mut drain_batch: Vec<PacketBuf> = Vec::with_capacity(MAX_PACKET_BATCH);
             while let Some(first) = resp_rx.recv().await {
-                inline_batch.clear();
-                inline_batch.push(first);
-                while inline_batch.len() < MAX_PACKET_BATCH {
+                drain_batch.clear();
+                drain_batch.push(first);
+                while drain_batch.len() < MAX_PACKET_BATCH {
                     match resp_rx.try_recv() {
-                        Ok(next) => inline_batch.push(next),
+                        Ok(next) => drain_batch.push(next),
                         Err(_) => break,
                     }
                 }
-                if write_packet_batch(&mut write_half, &mut inline_batch)
+                if write_packet_batch(&mut write_half, &mut drain_batch)
                     .await
                     .is_err()
                 {

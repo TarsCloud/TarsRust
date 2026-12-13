@@ -942,3 +942,278 @@ async fn test_server_inline_poll_promotes_slow_requests_concurrently() {
     server.shutdown_with_timeout(Duration::from_secs(1)).await;
     let _ = srv_handle.await;
 }
+
+// ============================================================================
+// 12. P1 #3: Server clears `fresh_recv_ts` when time elapses in a burst
+// ============================================================================
+
+#[tokio::test]
+async fn test_server_batch_timestamp_not_reused_as_fresh_after_delay() {
+    struct FreshCheckHandler;
+
+    #[async_trait::async_trait]
+    impl ServerProtocolHandler for FreshCheckHandler {
+        fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
+            tars_core::codec::parse_package(buff)
+        }
+
+        async fn invoke(&self, ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {
+            let req = RequestPacket::decode(pkg).unwrap();
+            if req.i_request_id == 1 {
+                // Synchronous inline delay (blocks the inline poll for 25ms)
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let flag = if ctx.has_fresh_recv_ts() { b"fresh" } else { b"stale" };
+            ResponsePacket::success(req.i_request_id, flag.to_vec())
+                .encode()
+                .unwrap()
+        }
+
+        fn invoke_timeout(&self, pkg: &[u8]) -> Vec<u8> {
+            let id = RequestPacket::decode(pkg).map(|r| r.i_request_id).unwrap_or(0);
+            ResponsePacket::timeout(id).encode().unwrap()
+        }
+
+        fn get_close_msg(&self) -> Vec<u8> {
+            vec![]
+        }
+
+        fn do_close(&self, _ctx: &Context) {}
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = TarsServer::new(Arc::new(FreshCheckHandler), TarsServerConfig::tcp(&addr.to_string()));
+    let srv_handle = tokio::spawn({
+        let s = server.clone();
+        async move {
+            let _ = s.serve_listener(listener).await;
+        }
+    });
+
+    // Send 2 frames coalesced in a SINGLE TCP write so both arrive in the same `read_buf`
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut coalesced = make_request_bytes(1, b"first", false);
+    coalesced.extend_from_slice(&make_request_bytes(2, b"second", false));
+    stream.write_all(&coalesced).await.unwrap();
+
+    let mut buf = bytes::BytesMut::with_capacity(4096);
+    let mut resps = Vec::new();
+    while resps.len() < 2 {
+        let n = tokio::time::timeout(Duration::from_secs(2), tokio::io::AsyncReadExt::read_buf(&mut stream, &mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0);
+        loop {
+            let (len, status) = tars_core::codec::parse_package(&buf);
+            if status == PackageStatus::Full {
+                let frame = buf.split_to(len);
+                resps.push(ResponsePacket::decode_framed(&frame).unwrap());
+            } else {
+                break;
+            }
+        }
+    }
+
+    assert_eq!(resps[0].i_request_id, 1);
+    assert_eq!(&resps[0].s_buffer[..], b"fresh");
+    assert_eq!(resps[1].i_request_id, 2);
+    assert_eq!(
+        &resps[1].s_buffer[..],
+        b"stale",
+        "2nd frame after 25ms delay must NOT reuse fresh_recv_ts=true"
+    );
+
+    drop(stream);
+    server.shutdown_with_timeout(Duration::from_secs(1)).await;
+    let _ = srv_handle.await;
+}
+
+// ============================================================================
+// 13. P1 #4: Blocked large write does not HOL-block reading subsequent requests
+// ============================================================================
+
+#[tokio::test]
+async fn test_server_large_write_does_not_hol_block_subsequent_requests() {
+    use std::sync::atomic::AtomicBool;
+
+    let second_seen = Arc::new(tokio::sync::Notify::new());
+    let second_seen_flag = Arc::new(AtomicBool::new(false));
+
+    struct BigThenSmallHandler {
+        seen: Arc<tokio::sync::Notify>,
+        flag: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ServerProtocolHandler for BigThenSmallHandler {
+        fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
+            tars_core::codec::parse_package(buff)
+        }
+
+        async fn invoke(&self, _ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {
+            let req = RequestPacket::decode(pkg).unwrap();
+            if req.i_request_id <= 16 {
+                // Return 128 KiB per response (16 * 128 KiB = 2 MiB -> fills kernel TCP sendbuf)
+                ResponsePacket::success(req.i_request_id, vec![0xABu8; 128 * 1024])
+                    .encode()
+                    .unwrap()
+            } else {
+                self.flag.store(true, Ordering::Release);
+                self.seen.notify_one();
+                ResponsePacket::success(req.i_request_id, b"ok".to_vec())
+                    .encode()
+                    .unwrap()
+            }
+        }
+
+        fn invoke_timeout(&self, pkg: &[u8]) -> Vec<u8> {
+            let id = RequestPacket::decode(pkg).map(|r| r.i_request_id).unwrap_or(0);
+            ResponsePacket::timeout(id).encode().unwrap()
+        }
+
+        fn get_close_msg(&self) -> Vec<u8> {
+            vec![]
+        }
+
+        fn do_close(&self, _ctx: &Context) {}
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = TarsServer::new(
+        Arc::new(BigThenSmallHandler {
+            seen: Arc::clone(&second_seen),
+            flag: Arc::clone(&second_seen_flag),
+        }),
+        TarsServerConfig::tcp(&addr.to_string()),
+    );
+    let srv_handle = tokio::spawn({
+        let s = server.clone();
+        async move {
+            let _ = s.serve_listener(listener).await;
+        }
+    });
+
+    // Connect a raw TCP client that intentionally DOES NOT READ yet so the server's
+    // socket send buffer fills up during the 16 x 128 KiB (2 MiB) responses (< 4 MiB watermark).
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    for id in 1..=16 {
+        stream.write_all(&make_request_bytes(id, b"big", false)).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Now send request #17 while the client STILL hasn't read a single byte!
+    stream.write_all(&make_request_bytes(17, b"small", false)).await.unwrap();
+
+    // Without non-blocking write queue, the server task would be stuck in `write_all().await`
+    // and request #17 would NEVER reach the handler. With non-blocking queue, it runs immediately!
+    let wait_res = tokio::time::timeout(Duration::from_secs(2), async {
+        if !second_seen_flag.load(Ordering::Acquire) {
+            second_seen.notified().await;
+        }
+    })
+    .await;
+    assert!(
+        wait_res.is_ok(),
+        "subsequent request #17 was head-of-line blocked by pending large writes!"
+    );
+
+    drop(stream);
+    server.shutdown_with_timeout(Duration::from_secs(1)).await;
+    let _ = srv_handle.await;
+}
+
+// ============================================================================
+// 14. P1 #5: Per-connection async task concurrency is bounded by `queue_cap`
+// ============================================================================
+
+#[tokio::test]
+async fn test_server_per_connection_async_concurrency_bounded_by_queue_cap() {
+    use std::sync::atomic::AtomicUsize;
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+
+    struct ConcurrencyTrackingHandler {
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ServerProtocolHandler for ConcurrencyTrackingHandler {
+        fn parse_package(&self, buff: &[u8]) -> (usize, PackageStatus) {
+            tars_core::codec::parse_package(buff)
+        }
+
+        async fn invoke(&self, _ctx: &mut Context, pkg: &[u8]) -> Vec<u8> {
+            let cur = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak.fetch_max(cur, Ordering::AcqRel);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            let req = RequestPacket::decode(pkg).unwrap();
+            ResponsePacket::success(req.i_request_id, b"ok".to_vec())
+                .encode()
+                .unwrap()
+        }
+
+        fn invoke_timeout(&self, pkg: &[u8]) -> Vec<u8> {
+            let id = RequestPacket::decode(pkg).map(|r| r.i_request_id).unwrap_or(0);
+            ResponsePacket::timeout(id).encode().unwrap()
+        }
+
+        fn get_close_msg(&self) -> Vec<u8> {
+            vec![]
+        }
+
+        fn do_close(&self, _ctx: &Context) {}
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg = TarsServerConfig::tcp(&addr.to_string());
+    cfg.queue_cap = 64;
+    let server = TarsServer::new(
+        Arc::new(ConcurrencyTrackingHandler {
+            active: Arc::clone(&active),
+            peak: Arc::clone(&peak),
+        }),
+        cfg,
+    );
+    let srv_handle = tokio::spawn({
+        let s = server.clone();
+        async move {
+            let _ = s.serve_listener(listener).await;
+        }
+    });
+
+    let proto = CollectingClientProtocol::new();
+    let client = TarsClient::new(&addr.to_string(), proto.clone(), TarsClientConfig::tcp());
+    client.reconnect().await.unwrap();
+
+    // Blast 200 slow async requests over a single TCP connection with queue_cap = 64
+    for id in 1..=200 {
+        client
+            .send(make_request_bytes(id, b"slow", false))
+            .await
+            .unwrap();
+    }
+
+    let all = proto.wait_for_count(200, Duration::from_secs(5)).await;
+    assert_eq!(all.len(), 200);
+    let max_seen = peak.load(Ordering::Acquire);
+    assert!(
+        max_seen <= 64,
+        "per-connection async concurrency exceeded queue_cap=64: peak={}",
+        max_seen
+    );
+    assert!(
+        max_seen >= 16,
+        "expected concurrent async execution up to cap, got peak={}",
+        max_seen
+    );
+
+    client.close();
+    server.shutdown_with_timeout(Duration::from_secs(1)).await;
+    let _ = srv_handle.await;
+}

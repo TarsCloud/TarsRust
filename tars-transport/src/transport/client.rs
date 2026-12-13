@@ -32,12 +32,19 @@ const MAX_RECONNECT_BACKOFF_MS: u64 = 2000;
 const UDP_BUF_SIZE: usize = 65535;
 /// Maximum retries for a failed write via `send_fail_queue`
 const MAX_SEND_RETRY: u8 = 1;
+/// Maximum total payload bytes coalesced into a single client `write_vectored` batch (128 KiB)
+/// so multiple large payloads do not block interleaved small RPCs on the same connection.
+const MAX_CLIENT_WRITE_BATCH_BYTES: usize = 128 * 1024;
 
 /// Message to be sent
 struct SendMessage {
     data: PacketBuf,
     retry: u8,
     oneway: bool,
+    /// True when `TarsClient` itself incremented `invoke_num` for this message and is responsible
+    /// for decrementing it; false when the caller (e.g. `AdapterProxy` / `ResponseSlotTable`)
+    /// owns exact 1-to-1 `invoke_num` accounting.
+    counted: bool,
 }
 
 /// Reason why an active connection loop ended
@@ -205,30 +212,38 @@ impl TarsClient {
     /// Send a request to the remote endpoint (expects a response; `invoke_num` is decremented
     /// when a `PackageStatus::Full` response is received or via `dec_invoke_num()`).
     pub async fn send(&self, data: Vec<u8>) -> Result<()> {
-        self.send_internal(PacketBuf::from(data), false).await
+        self.send_internal(PacketBuf::from(data), false, true).await
     }
 
     /// Send a zero-copy [`PacketBuf`] request to the remote endpoint.
     pub async fn send_packet(&self, data: PacketBuf) -> Result<()> {
-        self.send_internal(data, false).await
+        self.send_internal(data, false, true).await
+    }
+
+    /// Send a zero-copy [`PacketBuf`] two-way request whose `invoke_num` is already accounted for
+    /// 1-to-1 by the protocol layer (`ClientProtocol::manages_invoke_accounting() == true`).
+    pub async fn send_packet_uncounted(&self, data: PacketBuf) -> Result<()> {
+        self.send_internal(data, false, false).await
     }
 
     /// Send a one-way request (no response expected; `invoke_num` is decremented once written).
     pub async fn send_oneway(&self, data: Vec<u8>) -> Result<()> {
-        self.send_internal(PacketBuf::from(data), true).await
+        self.send_internal(PacketBuf::from(data), true, true).await
     }
 
     /// Send a zero-copy [`PacketBuf`] one-way request.
     pub async fn send_oneway_packet(&self, data: PacketBuf) -> Result<()> {
-        self.send_internal(data, true).await
+        self.send_internal(data, true, true).await
     }
 
-    async fn send_internal(&self, data: PacketBuf, oneway: bool) -> Result<()> {
+    async fn send_internal(&self, data: PacketBuf, oneway: bool, counted: bool) -> Result<()> {
         if self.closed.load(Ordering::Acquire) || self.draining.load(Ordering::Acquire) {
             return Err(TarsError::ConnectionClosed);
         }
 
-        self.invoke_num.fetch_add(1, Ordering::AcqRel);
+        if counted {
+            self.invoke_num.fetch_add(1, Ordering::AcqRel);
+        }
         let is_connected = self.connected.load(Ordering::Acquire);
         if !is_connected {
             self.touch_activity();
@@ -238,6 +253,7 @@ impl TarsClient {
             data,
             retry: 0,
             oneway,
+            counted,
         };
 
         let enqueue_res = match self.send_tx.try_send(msg) {
@@ -255,7 +271,9 @@ impl TarsClient {
         };
 
         if let Err(e) = enqueue_res {
-            self.dec_invoke_num();
+            if counted {
+                self.dec_invoke_num();
+            }
             return Err(e);
         }
 
@@ -309,8 +327,10 @@ impl TarsClient {
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.connected.store(false, Ordering::Release);
             *self.preconnected.lock() = None;
-            if self.send_fail_queue.lock().take().is_some() {
-                self.dec_invoke_num();
+            if let Some(evicted) = self.send_fail_queue.lock().take() {
+                if evicted.counted {
+                    self.dec_invoke_num();
+                }
             }
             self.close_notify.notify_waiters();
             self.invoke_zero_notify.notify_waiters();
@@ -571,11 +591,15 @@ impl TarsClient {
         if let Some(client) = weak.upgrade() {
             client.closed.store(true, Ordering::Release);
             client.connected.store(false, Ordering::Release);
-            if client.send_fail_queue.lock().take().is_some() {
-                client.dec_invoke_num();
+            if let Some(evicted) = client.send_fail_queue.lock().take() {
+                if evicted.counted {
+                    client.dec_invoke_num();
+                }
             }
-            if pending_msg.take().is_some() {
-                client.dec_invoke_num();
+            if let Some(evicted) = pending_msg.take() {
+                if evicted.counted {
+                    client.dec_invoke_num();
+                }
             }
             client.protocol.on_disconnect();
         }
@@ -671,16 +695,17 @@ impl TarsClient {
     }
 
     /// Re-queue a failed message into the 1-slot `send_fail_queue` if retries remain,
-    /// otherwise drop it and decrement `invoke_num`.
+    /// otherwise drop it and decrement `invoke_num` (if counted by `TarsClient`).
     fn requeue_failed_message(&self, mut msg: SendMessage) {
         if msg.retry < MAX_SEND_RETRY && !self.closed.load(Ordering::Acquire) {
             msg.retry += 1;
             let mut slot = self.send_fail_queue.lock();
-            if slot.replace(msg).is_some() {
-                // Evicted an older retry message; account for its invoke_num
-                self.dec_invoke_num();
+            if let Some(evicted) = slot.replace(msg) {
+                if evicted.counted {
+                    self.dec_invoke_num();
+                }
             }
-        } else {
+        } else if msg.counted {
             self.dec_invoke_num();
         }
     }
@@ -688,7 +713,8 @@ impl TarsClient {
     /// Write a single message on a stream transport (TCP/TLS) using scatter-gather `writev`.
     ///
     /// Does NOT decrement `invoke_num` for normal requests (decrement happens when
-    /// `PackageStatus::Full` response arrives). Decrements `invoke_num` on write success
+    /// `PackageStatus::Full` response arrives, or in the protocol layer when
+    /// `manages_invoke_accounting()` is true). Decrements `invoke_num` on write success
     /// ONLY for `oneway` requests.
     async fn write_stream_message<W: AsyncWrite + Unpin>(
         &self,
@@ -708,7 +734,9 @@ impl TarsClient {
         match optional_timeout(write_timeout, write_packet_batch(write_half, &mut single)).await {
             Ok(Ok(())) => {
                 if msg.oneway {
-                    self.dec_invoke_num();
+                    if msg.counted {
+                        self.dec_invoke_num();
+                    }
                 } else {
                     conn_sent.fetch_add(1, Ordering::AcqRel);
                 }
@@ -721,8 +749,9 @@ impl TarsClient {
                         data,
                         retry: msg.retry,
                         oneway: msg.oneway,
+                        counted: msg.counted,
                     });
-                } else {
+                } else if msg.counted {
                     self.dec_invoke_num();
                 }
                 Err(TarsError::Transport(e))
@@ -734,8 +763,9 @@ impl TarsClient {
                         data,
                         retry: msg.retry,
                         oneway: msg.oneway,
+                        counted: msg.counted,
                     });
-                } else {
+                } else if msg.counted {
                     self.dec_invoke_num();
                 }
                 Err(TarsError::Timeout(write_timeout.as_millis() as u64))
@@ -761,34 +791,41 @@ impl TarsClient {
         let write_timeout = self.config.write_timeout;
         self.touch_activity();
 
-        let first_meta = (msgs[0].retry, msgs[0].oneway);
+        let first_meta = (msgs[0].retry, msgs[0].oneway, msgs[0].counted);
         let first_backup = if msgs[0].retry < MAX_SEND_RETRY {
             Some(msgs[0].data.clone())
         } else {
             None
         };
 
-        let mut normal_sent = 0i32;
-        let mut oneway_sent = 0i32;
+        let mut all_normal_sent = 0i32;
+        let mut counted_normal_sent = 0i32;
+        let mut counted_oneway_sent = 0i32;
         bufs.clear();
         for m in msgs.drain(..) {
-            if m.oneway {
-                oneway_sent += 1;
-            } else {
-                normal_sent += 1;
+            if !m.oneway {
+                all_normal_sent += 1;
+            }
+            if m.counted {
+                if m.oneway {
+                    counted_oneway_sent += 1;
+                } else {
+                    counted_normal_sent += 1;
+                }
             }
             bufs.push(m.data);
         }
-        let total = normal_sent + oneway_sent;
+        let counted_total = counted_normal_sent + counted_oneway_sent;
+        let first_counted = if first_meta.2 { 1 } else { 0 };
 
         match optional_timeout(write_timeout, write_packet_batch(write_half, bufs)).await {
             Ok(Ok(())) => {
                 bufs.clear();
-                if oneway_sent > 0 {
-                    self.dec_invoke_num_by(oneway_sent);
+                if counted_oneway_sent > 0 {
+                    self.dec_invoke_num_by(counted_oneway_sent);
                 }
-                if normal_sent > 0 {
-                    conn_sent.fetch_add(normal_sent, Ordering::AcqRel);
+                if all_normal_sent > 0 {
+                    conn_sent.fetch_add(all_normal_sent, Ordering::AcqRel);
                 }
                 Ok(())
             }
@@ -800,12 +837,13 @@ impl TarsClient {
                         data,
                         retry: first_meta.0,
                         oneway: first_meta.1,
+                        counted: first_meta.2,
                     });
-                    if total > 1 {
-                        self.dec_invoke_num_by(total - 1);
+                    if counted_total > first_counted {
+                        self.dec_invoke_num_by(counted_total - first_counted);
                     }
-                } else {
-                    self.dec_invoke_num_by(total);
+                } else if counted_total > 0 {
+                    self.dec_invoke_num_by(counted_total);
                 }
                 Err(TarsError::Transport(e))
             }
@@ -817,12 +855,13 @@ impl TarsClient {
                         data,
                         retry: first_meta.0,
                         oneway: first_meta.1,
+                        counted: first_meta.2,
                     });
-                    if total > 1 {
-                        self.dec_invoke_num_by(total - 1);
+                    if counted_total > first_counted {
+                        self.dec_invoke_num_by(counted_total - first_counted);
                     }
-                } else {
-                    self.dec_invoke_num_by(total);
+                } else if counted_total > 0 {
+                    self.dec_invoke_num_by(counted_total);
                 }
                 Err(TarsError::Timeout(write_timeout.as_millis() as u64))
             }
@@ -885,9 +924,11 @@ impl TarsClient {
                             match status {
                                 PackageStatus::Full => {
                                     let pkg = accumulated.split_to(pkg_len).freeze();
-                                    // Decrement invoke_num on PackageFull (matching tarsclient.go:248)
-                                    saturating_dec(&conn_sent_for_read, 1);
-                                    client_for_read.dec_invoke_num();
+                                    if !client_for_read.protocol.manages_invoke_accounting() {
+                                        // Decrement invoke_num on PackageFull (matching tarsclient.go:248)
+                                        saturating_dec(&conn_sent_for_read, 1);
+                                        client_for_read.dec_invoke_num();
+                                    }
                                     client_for_read.protocol.recv_bytes(pkg);
                                 }
                                 PackageStatus::Less => break,
@@ -962,10 +1003,16 @@ impl TarsClient {
                     match maybe_msg {
                         Some(first) => {
                             batch.clear();
+                            let mut batch_bytes = first.data.len();
                             batch.push(first);
-                            while batch.len() < MAX_PACKET_BATCH {
+                            while batch.len() < MAX_PACKET_BATCH
+                                && batch_bytes < MAX_CLIENT_WRITE_BATCH_BYTES
+                            {
                                 match send_rx.try_recv() {
-                                    Ok(next) => batch.push(next),
+                                    Ok(next) => {
+                                        batch_bytes += next.data.len();
+                                        batch.push(next);
+                                    }
                                     Err(_) => break,
                                 }
                             }
@@ -1016,10 +1063,12 @@ impl TarsClient {
         let bytes = msg.data.to_bytes();
         match optional_timeout(write_timeout, sock.send(&bytes)).await {
             Ok(Ok(_)) => {
-                if msg.oneway {
-                    self.dec_invoke_num();
-                } else {
-                    conn_sent.fetch_add(1, Ordering::AcqRel);
+                if msg.counted {
+                    if msg.oneway {
+                        self.dec_invoke_num();
+                    } else {
+                        conn_sent.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
                 Ok(())
             }
@@ -1064,8 +1113,10 @@ impl TarsClient {
                         match status {
                             PackageStatus::Full => {
                                 let pkg = datagram[..pkg_len].to_vec();
-                                saturating_dec(&conn_sent_for_read, 1);
-                                client_for_read.dec_invoke_num();
+                                if !client_for_read.protocol.manages_invoke_accounting() {
+                                    saturating_dec(&conn_sent_for_read, 1);
+                                    client_for_read.dec_invoke_num();
+                                }
                                 client_for_read.protocol.recv(pkg);
                             }
                             PackageStatus::Less => {
@@ -1164,7 +1215,7 @@ impl TarsClient {
 
     fn release_conn_sent(&self, conn_sent: &AtomicI32) -> i32 {
         let remaining = conn_sent.swap(0, Ordering::AcqRel);
-        if remaining > 0 {
+        if remaining > 0 && !self.protocol.manages_invoke_accounting() {
             self.dec_invoke_num_by(remaining);
         }
         remaining

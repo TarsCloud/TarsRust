@@ -7,8 +7,11 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -152,24 +155,58 @@ impl FilterSource {
         }
     }
 
-    fn build_client_chain(&self, invoke_fn: InvokeFn) -> Option<ClientFilter> {
+    fn cached_client_chain(&self) -> Option<ClientFilter> {
         match self {
-            FilterSource::Snapshot(f) => {
-                if f.has_client_filters() {
-                    Some(f.build_client_filter(invoke_fn))
-                } else {
-                    None
-                }
-            }
-            FilterSource::Shared(lock) => {
-                let f = lock.read();
-                if f.has_client_filters() {
-                    Some(f.build_client_filter(invoke_fn))
-                } else {
-                    None
-                }
-            }
+            FilterSource::Snapshot(f) => f.cached_client_filter(),
+            FilterSource::Shared(lock) => lock.read().cached_client_filter(),
         }
+    }
+}
+
+/// Optimistically polls `fut` once before allocating a `tokio::time::Sleep` timer.
+///
+/// On the 99.99% fast path where `TarsClient::send_packet_uncounted` succeeds synchronously via
+/// `try_send`, this incurs zero timer wheel overhead. When the send queue is full/backpressured,
+/// it enforces the exact same `deadline` as the response waiter so total RPC latency never
+/// exceeds the caller's timeout budget.
+struct OptimisticDeadline<F> {
+    fut: F,
+    deadline: tokio::time::Instant,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    timeout_ms: u64,
+}
+
+impl<F: Future<Output = Result<()>>> Future for OptimisticDeadline<F> {
+    type Output = Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // SAFETY: `fut` is structurally pinned, and `sleep` is already `Pin<Box<Sleep>>`.
+        let this = unsafe { self.get_unchecked_mut() };
+        let fut = unsafe { Pin::new_unchecked(&mut this.fut) };
+        if let Poll::Ready(res) = fut.poll(cx) {
+            return Poll::Ready(res);
+        }
+        let sleep = this
+            .sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(this.deadline)));
+        if sleep.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(TarsError::Timeout(this.timeout_ms)));
+        }
+        Poll::Pending
+    }
+}
+
+#[inline]
+fn await_with_deadline<F: Future<Output = Result<()>>>(
+    fut: F,
+    deadline: tokio::time::Instant,
+    timeout_ms: u64,
+) -> OptimisticDeadline<F> {
+    OptimisticDeadline {
+        fut,
+        deadline,
+        sleep: None,
+        timeout_ms,
     }
 }
 
@@ -1064,7 +1101,7 @@ impl ServantProxy {
         let (timeout, _) = self.prepare_from_context(&ctx, &mut req, &mut route)?;
 
         if !self.has_active_filters() {
-            return self.invoke_fast_oneway(ctx, req, route).await;
+            return self.invoke_fast_oneway(ctx, req, route, timeout).await;
         }
 
         let _ = self.invoke_with_filters(ctx, req, route, timeout).await?;
@@ -1228,13 +1265,21 @@ impl ServantProxy {
 
             let waiter = adapter.acquire_response_waiter();
             req.i_request_id = waiter.request_id();
+            let timeout_ms = timeout.as_millis() as u64;
+            let deadline = tokio::time::Instant::now() + timeout;
 
-            if let Err(e) = adapter.send_take_body(&mut req).await {
+            if let Err(e) = await_with_deadline(
+                adapter.send_take_body_for_waiter(&mut req, &waiter),
+                deadline,
+                timeout_ms,
+            )
+            .await
+            {
                 adapter.fail_add();
                 return Err(e);
             }
 
-            match tokio::time::timeout(timeout, waiter).await {
+            match tokio::time::timeout_at(deadline, waiter).await {
                 Ok(Ok(resp)) => {
                     if need_check {
                         let ep = adapter.endpoint().clone();
@@ -1300,6 +1345,7 @@ impl ServantProxy {
         ctx: Context,
         mut req: RequestPacket,
         route: RouteHint,
+        timeout: Duration,
     ) -> Result<()> {
         let stat = if self.has_stat_reporter.load(Ordering::Acquire) {
             self.stat_reporter.read().clone()
@@ -1328,7 +1374,14 @@ impl ServantProxy {
                 ctx.set_server_addr(&ep.host, ep.port);
             }
 
-            if let Err(e) = adapter.send_take_body(&mut req).await {
+            let deadline = tokio::time::Instant::now() + timeout;
+            if let Err(e) = await_with_deadline(
+                adapter.send_take_body(&mut req),
+                deadline,
+                timeout.as_millis() as u64,
+            )
+            .await
+            {
                 adapter.fail_add();
                 return Err(e);
             }
@@ -1354,8 +1407,17 @@ impl ServantProxy {
         route: RouteHint,
         timeout: Duration,
     ) -> Result<Message> {
-        let start = Instant::now();
-        let func_name = req.s_func_name.clone();
+        let stat = if self.has_stat_reporter.load(Ordering::Acquire) {
+            self.stat_reporter.read().clone()
+        } else {
+            None
+        };
+        let stat_start = stat.as_ref().map(|_| Instant::now());
+        let func_name = if stat.is_some() {
+            Some(req.s_func_name.clone())
+        } else {
+            None
+        };
         let is_oneway = req.c_packet_type == consts::TARS_ONEWAY;
         if req.i_request_id == 0 {
             req.i_request_id = gen_request_id();
@@ -1365,16 +1427,17 @@ impl ServantProxy {
         msg.hash_code = route.hash_code;
         msg.hash_type = route.hash_type;
 
-        let selected_ep: Arc<RwLock<Option<Endpoint>>> = Arc::new(RwLock::new(None));
+        let selected_ep: Option<Arc<RwLock<Option<Endpoint>>>> =
+            stat.as_ref().map(|_| Arc::new(RwLock::new(None)));
         let obj_queue_max = self.obj_queue_max.load(Ordering::Relaxed);
 
         let pool = Arc::clone(&self.pool);
         let queue_len = Arc::clone(&self.queue_len);
-        let ep_slot = Arc::clone(&selected_ep);
+        let ep_slot = selected_ep.clone();
         let invoke_fn: InvokeFn = Arc::new(move |c, m, t| {
             let pool = Arc::clone(&pool);
             let queue_len = Arc::clone(&queue_len);
-            let ep_slot = Arc::clone(&ep_slot);
+            let ep_slot = ep_slot.clone();
             Box::pin(async move {
                 Self::do_invoke_core(pool, queue_len, obj_queue_max, ep_slot, c, m, t).await
             })
@@ -1383,7 +1446,7 @@ impl ServantProxy {
             .filters
             .read()
             .as_ref()
-            .and_then(|src| src.build_client_chain(Arc::clone(&invoke_fn)));
+            .and_then(|src| src.cached_client_chain());
 
         let result = if let Some(chain) = filter_chain {
             chain(ctx, msg, invoke_fn, timeout).await
@@ -1391,11 +1454,9 @@ impl ServantProxy {
             invoke_fn(ctx, msg, timeout).await
         };
 
-        if self.has_stat_reporter.load(Ordering::Acquire) {
-            if let Some(stat) = self.stat_reporter.read().clone() {
-                let ep = selected_ep.read().clone();
-                self.report_client_stat(&stat, &func_name, is_oneway, ep.as_ref(), &result, start);
-            }
+        if let (Some(stat), Some(start), Some(func_name)) = (stat, stat_start, func_name) {
+            let ep = selected_ep.and_then(|s| s.read().clone());
+            self.report_client_stat(&stat, &func_name, is_oneway, ep.as_ref(), &result, start);
         }
 
         result
@@ -1406,7 +1467,7 @@ impl ServantProxy {
         pool: Arc<SharedEndpointPool>,
         queue_len: Arc<AtomicI32>,
         obj_queue_max: i32,
-        selected_ep: Arc<RwLock<Option<Endpoint>>>,
+        selected_ep: Option<Arc<RwLock<Option<Endpoint>>>>,
         ctx: Context,
         mut msg: Message,
         timeout: Duration,
@@ -1425,12 +1486,19 @@ impl ServantProxy {
 
         let is_oneway = msg.req.c_packet_type == consts::TARS_ONEWAY;
 
-        let ep = adapter.endpoint().clone();
+        let ep = adapter.endpoint();
         ctx.set_server_addr(&ep.host, ep.port);
-        *selected_ep.write() = Some(ep.clone());
+        if let Some(ref slot) = selected_ep {
+            *slot.write() = Some(ep.clone());
+        }
+
+        let timeout_ms = timeout.as_millis() as u64;
+        let deadline = tokio::time::Instant::now() + timeout;
 
         if is_oneway {
-            if let Err(e) = adapter.send(&msg.req).await {
+            if let Err(e) =
+                await_with_deadline(adapter.send(&msg.req), deadline, timeout_ms).await
+            {
                 adapter.fail_add();
                 return Err(e);
             }
@@ -1442,18 +1510,25 @@ impl ServantProxy {
 
         let waiter = adapter.acquire_response_waiter();
         msg.req.i_request_id = waiter.request_id();
-        if let Err(e) = adapter.send(&msg.req).await {
+        if let Err(e) = await_with_deadline(
+            adapter.send_for_waiter(&msg.req, &waiter),
+            deadline,
+            timeout_ms,
+        )
+        .await
+        {
             adapter.fail_add();
             return Err(e);
         }
 
-        match tokio::time::timeout(timeout, waiter).await {
+        match tokio::time::timeout_at(deadline, waiter).await {
             Ok(Ok(resp)) => {
                 // On successful probe of a recovered adapter, call `reset()` to clear historical
                 // failure counters and re-add the endpoint to all selectors!
                 if need_check {
+                    let ep_owned = adapter.endpoint().clone();
                     adapter.reset();
-                    pool.add_alive_ep(ep).await;
+                    pool.add_alive_ep(ep_owned).await;
                 }
                 adapter.success_add();
 
@@ -1609,5 +1684,58 @@ mod tests {
         // Remove ep2 from both active and inactive -> ep2 adapter must be closed
         proxy.refresh_endpoints_with_inactive(vec![ep1.clone(), ep3.clone()], vec![]);
         assert!(adp2.is_closed(), "dropped adapter must be closed");
+    }
+
+    #[tokio::test]
+    async fn test_invoke_timeout_bounds_send_queue_wait() {
+        // Bind a listener that accepts TCP connections but NEVER reads, filling the send path,
+        // with queue_len = 1 and write_timeout = 3s. A 25ms RPC must time out around 25ms,
+        // NOT wait for the 3s write_timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _blackhole = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let cfg = TarsClientConfig::tcp()
+            .with_queue_len(1)
+            .with_write_timeout(Duration::from_secs(3))
+            .with_dial_timeout(Duration::from_secs(2));
+        let proxy = ServantProxy::new(
+            "Test.SlowServer.SlowObj",
+            vec![Endpoint::tcp("127.0.0.1", port)],
+            cfg,
+        );
+        proxy.set_timeout(25);
+
+        // Fill the 1-slot send channel + socket buffer with large oneway payloads
+        let big = vec![0x42u8; 256 * 1024];
+        let mut timed_out_fast = false;
+        for _ in 0..32 {
+            let start = Instant::now();
+            let res = proxy
+                .invoke(
+                    Context::with_timeout(Duration::from_millis(25)),
+                    "echo",
+                    big.clone(),
+                    HashMap::new(),
+                    HashMap::new(),
+                )
+                .await;
+            let elapsed = start.elapsed();
+            if matches!(res, Err(TarsError::Timeout(_))) {
+                assert!(
+                    elapsed < Duration::from_millis(250),
+                    "25ms RPC waited {:?} (exceeded unified timeout budget!)",
+                    elapsed
+                );
+                timed_out_fast = true;
+                break;
+            }
+        }
+        assert!(timed_out_fast, "expected timeout within unified 25ms budget");
+        proxy.pool.close();
     }
 }

@@ -21,6 +21,10 @@ pub struct TarsClientConfig {
     pub dial_timeout: Duration,
     /// TLS configuration (for SSL)
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
+    /// Number of parallel TCP connections per endpoint (`>= 1`, default `1`).
+    /// Values `> 1` stripe RPCs across independent `TarsClient` + `ResponseSlotTable` shards
+    /// to scale across multi-core Tokio workers.
+    pub conns_per_endpoint: usize,
 }
 
 impl Default for TarsClientConfig {
@@ -33,6 +37,7 @@ impl Default for TarsClientConfig {
             write_timeout: Duration::from_secs(3),
             dial_timeout: Duration::from_secs(3),
             tls_config: None,
+            conns_per_endpoint: 1,
         }
     }
 }
@@ -93,6 +98,12 @@ impl TarsClientConfig {
     /// Set TLS configuration
     pub fn with_tls_config(mut self, tls_config: Arc<rustls::ClientConfig>) -> Self {
         self.tls_config = Some(tls_config);
+        self
+    }
+
+    /// Set number of parallel connections per endpoint (`>= 1`).
+    pub fn with_conns_per_endpoint(mut self, conns: usize) -> Self {
+        self.conns_per_endpoint = conns.max(1);
         self
     }
 

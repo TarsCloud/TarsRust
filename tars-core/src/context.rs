@@ -309,6 +309,14 @@ impl Context {
         self.fresh_recv_ts
     }
 
+    /// Clear the fresh-timestamp hint when wall-clock time has elapsed since the frame was read
+    /// from the socket (e.g. across batched flushes or slow inline handlers), forcing downstream
+    /// timeout checks to compare against the real current clock.
+    #[inline]
+    pub fn clear_fresh_recv_ts(&mut self) {
+        self.fresh_recv_ts = false;
+    }
+
     /// Explicit deadline set on this `Context` (if any), without calling `Instant::now()`.
     #[inline]
     pub fn deadline(&self) -> Option<Instant> {

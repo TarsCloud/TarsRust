@@ -171,6 +171,15 @@ pub trait ClientProtocol: Send + Sync {
 
     /// Notify handler that the underlying connection dropped so in-flight requests can fail fast
     fn on_disconnect(&self) {}
+
+    /// Return `true` when the protocol layer (e.g. `AdapterProxy` / `ResponseSlotTable`) owns
+    /// exact 1-to-1 `invoke_num` accounting for two-way requests via `inc_invoke_num()` /
+    /// `dec_invoke_num()`. When `true`, `TarsClient` does not decrement `invoke_num` on
+    /// `PackageStatus::Full` or disconnect for uncounted two-way packets, preventing double
+    /// decrements on late responses or timeouts.
+    fn manages_invoke_accounting(&self) -> bool {
+        false
+    }
 }
 
 /// Server protocol interface for request handling

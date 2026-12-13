@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use tars_core::{Context, Result, TarsError};
 use tars_protocol::{RequestPacket, ResponsePacket};
 
@@ -203,6 +203,15 @@ fn status_from_error(err: &TarsError) -> i32 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FilterCacheKey {
+    version: u64,
+    has_legacy: bool,
+    pre_len: usize,
+    post_len: usize,
+    mw_len: usize,
+}
+
 /// Filter chain management
 #[derive(Default)]
 pub struct Filters {
@@ -224,6 +233,14 @@ pub struct Filters {
     pub server_middlewares: Vec<ServerFilterMiddleware>,
     /// Optional server dispatch reporter
     pub dispatch_reporter: Option<DispatchReporter>,
+    /// Monotonic version bumped whenever client filters are registered
+    client_version: u64,
+    /// Monotonic version bumped whenever server filters are registered
+    server_version: u64,
+    /// Cached compiled client filter chain (calls its `invoke_fn` argument at leaf)
+    cached_client: Mutex<Option<(FilterCacheKey, ClientFilter)>>,
+    /// Cached compiled server filter chain (calls its `dispatch` argument at leaf)
+    cached_server: Mutex<Option<(FilterCacheKey, ServerFilter)>>,
 }
 
 impl Filters {
@@ -262,41 +279,124 @@ impl Filters {
     /// Register client filter (legacy)
     pub fn register_client_filter(&mut self, filter: ClientFilter) {
         self.client_filter = Some(filter);
+        self.client_version = self.client_version.wrapping_add(1);
+        *self.cached_client.lock() = None;
     }
 
     /// Register pre-invoke client filter
     pub fn register_pre_client_filter(&mut self, filter: ClientFilter) {
         self.pre_client_filters.push(filter);
+        self.client_version = self.client_version.wrapping_add(1);
+        *self.cached_client.lock() = None;
     }
 
     /// Register post-invoke client filter
     pub fn register_post_client_filter(&mut self, filter: ClientFilter) {
         self.post_client_filters.push(filter);
+        self.client_version = self.client_version.wrapping_add(1);
+        *self.cached_client.lock() = None;
     }
 
     /// Use client filter middleware (recommended)
     pub fn use_client_middleware(&mut self, middleware: ClientFilterMiddleware) {
         self.client_middlewares.push(middleware);
+        self.client_version = self.client_version.wrapping_add(1);
+        *self.cached_client.lock() = None;
     }
 
     /// Register server filter (legacy)
     pub fn register_server_filter(&mut self, filter: ServerFilter) {
         self.server_filter = Some(filter);
+        self.server_version = self.server_version.wrapping_add(1);
+        *self.cached_server.lock() = None;
     }
 
     /// Register pre-invoke server filter
     pub fn register_pre_server_filter(&mut self, filter: ServerFilter) {
         self.pre_server_filters.push(filter);
+        self.server_version = self.server_version.wrapping_add(1);
+        *self.cached_server.lock() = None;
     }
 
     /// Register post-invoke server filter
     pub fn register_post_server_filter(&mut self, filter: ServerFilter) {
         self.post_server_filters.push(filter);
+        self.server_version = self.server_version.wrapping_add(1);
+        *self.cached_server.lock() = None;
     }
 
     /// Use server filter middleware (recommended)
     pub fn use_server_middleware(&mut self, middleware: ServerFilterMiddleware) {
         self.server_middlewares.push(middleware);
+        self.server_version = self.server_version.wrapping_add(1);
+        *self.cached_server.lock() = None;
+    }
+
+    #[inline]
+    fn client_cache_key(&self) -> FilterCacheKey {
+        FilterCacheKey {
+            version: self.client_version,
+            has_legacy: self.client_filter.is_some(),
+            pre_len: self.pre_client_filters.len(),
+            post_len: self.post_client_filters.len(),
+            mw_len: self.client_middlewares.len(),
+        }
+    }
+
+    #[inline]
+    fn server_cache_key(&self) -> FilterCacheKey {
+        FilterCacheKey {
+            version: self.server_version,
+            has_legacy: self.server_filter.is_some(),
+            pre_len: self.pre_server_filters.len(),
+            post_len: self.post_server_filters.len(),
+            mw_len: self.server_middlewares.len(),
+        }
+    }
+
+    /// Return the cached compiled client filter chain (or `None` if no client filters are installed).
+    ///
+    /// Unlike `build_client_filter(invoke)`, the cached chain delegates its innermost leaf to the
+    /// `invoke_fn` argument passed on each call, eliminating per-RPC middleware closure rebuilds.
+    pub fn cached_client_filter(&self) -> Option<ClientFilter> {
+        if !self.has_client_filters() {
+            return None;
+        }
+        let key = self.client_cache_key();
+        let mut cache = self.cached_client.lock();
+        if let Some((cached_key, ref chain)) = *cache {
+            if cached_key == key {
+                return Some(Arc::clone(chain));
+            }
+        }
+        let leaf: ClientFilter =
+            Arc::new(|ctx, msg, invoke_fn, timeout| invoke_fn(ctx, msg, timeout));
+        let chain = self.compose_client_filter(leaf);
+        *cache = Some((key, Arc::clone(&chain)));
+        Some(chain)
+    }
+
+    /// Return the cached compiled server filter chain (or `None` if no server filters are installed).
+    ///
+    /// Unlike `build_server_filter(dispatch)`, the cached chain delegates its innermost leaf to the
+    /// `dispatch` argument passed on each call, eliminating per-RPC middleware closure rebuilds.
+    pub fn cached_server_filter(&self) -> Option<ServerFilter> {
+        if !self.has_server_filters() {
+            return None;
+        }
+        let key = self.server_cache_key();
+        let mut cache = self.cached_server.lock();
+        if let Some((cached_key, ref chain)) = *cache {
+            if cached_key == key {
+                return Some(Arc::clone(chain));
+            }
+        }
+        let leaf: ServerFilter = Arc::new(|ctx, dispatch, imp, req, with_ctx| {
+            dispatch(ctx, imp, req, with_ctx)
+        });
+        let chain = self.compose_server_filter(leaf);
+        *cache = Some((key, Arc::clone(&chain)));
+        Some(chain)
     }
 
     /// Build middleware chain for client (composes `pre -> middlewares -> legacy -> invoke -> post`).
@@ -305,10 +405,14 @@ impl Filters {
     /// and still run even if the underlying `invoke` returns an error (preserving the original error),
     /// matching `TarsGo/tars/servant.go:200-205`.
     pub fn build_client_filter(&self, invoke: InvokeFn) -> ClientFilter {
-        let mut current: ClientFilter = Arc::new(move |ctx, msg, _invoke, timeout| {
+        let leaf: ClientFilter = Arc::new(move |ctx, msg, _invoke, timeout| {
             let invoke = Arc::clone(&invoke);
             Box::pin(async move { invoke(ctx, msg, timeout).await })
         });
+        self.compose_client_filter(leaf)
+    }
+
+    fn compose_client_filter(&self, mut current: ClientFilter) -> ClientFilter {
 
         // Wrap post-invoke filters to execute in registration order (post[0] -> post[1] -> ...),
         // even when the inner invoke returns an error.
@@ -413,10 +517,14 @@ impl Filters {
     /// and still run even if `dispatch` returns an error (preserving the original error),
     /// matching `TarsGo/tars/tarsprotocol.go:129-134`.
     pub fn build_server_filter(&self, dispatch: DispatchFn) -> ServerFilter {
-        let mut current: ServerFilter = Arc::new(move |ctx, _dispatch, imp, req, with_ctx| {
+        let leaf: ServerFilter = Arc::new(move |ctx, _dispatch, imp, req, with_ctx| {
             let dispatch = Arc::clone(&dispatch);
             Box::pin(async move { dispatch(ctx, imp, req, with_ctx).await })
         });
+        self.compose_server_filter(leaf)
+    }
+
+    fn compose_server_filter(&self, mut current: ServerFilter) -> ServerFilter {
 
         // Wrap post-invoke filters to execute in registration order (post[0] -> post[1] -> ...),
         // even when dispatch returns an error.
