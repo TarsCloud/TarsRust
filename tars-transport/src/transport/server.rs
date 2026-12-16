@@ -592,6 +592,13 @@ impl TarsServer {
     {
         let queue_cap = self.config.queue_cap.clamp(64, 10_000_000);
         let (resp_tx, mut resp_rx) = mpsc::channel::<PacketBuf>(queue_cap);
+        let push_tx = resp_tx.clone();
+        let push_writer = tars_core::context::PushWriter(Arc::new(move |frame| {
+            push_tx.try_send(PacketBuf::Single(frame.into())).map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => TarsError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => TarsError::ConnectionClosed,
+            })
+        }));
         let write_timeout = self.config.write_timeout;
         let handle_timeout = self.config.handle_timeout;
         let read_timeout = self.config.read_timeout;
@@ -763,6 +770,7 @@ impl TarsServer {
                                     batch_now,
                                 ),
                             };
+                            ctx.bind_push_writer(conn_id, push_writer.clone());
                             if !ts_is_fresh {
                                 ctx.clear_fresh_recv_ts();
                             }

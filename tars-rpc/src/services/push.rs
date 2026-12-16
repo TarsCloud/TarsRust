@@ -103,6 +103,11 @@ impl PushServer {
         })
     }
 
+    /// Push on the TCP session of a regular generated RPC servant.
+    pub fn send_current(ctx: &Context, data: &[u8]) -> Result<()> {
+        ctx.send_push_frame(Self::encode_push_packet(data)?)
+    }
+
     /// Encode a push message as a framed `ResponsePacket` with `i_request_id = 0`
     /// (matching `TarsGo/tars/protocol/push/server.go:35-38`).
     pub fn encode_push_packet(data: &[u8]) -> Result<Vec<u8>> {
