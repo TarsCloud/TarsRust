@@ -269,6 +269,9 @@ fn build_cpp_binaries(
     (cpp_server_bin, cpp_client_bin)
 }
 
+#[path = "../compiler.rs"]
+mod compiler;
+
 #[test]
 fn cross_language_3x3_rpc_matrix() {
     if env::var("TARS_SKIP_CROSS_LANG").as_deref() == Ok("1") {
@@ -282,8 +285,7 @@ fn cross_language_3x3_rpc_matrix() {
         .and_then(|p| p.parent())
         .expect("workspace root")
         .to_path_buf();
-    let protoc_dir = repo_root.join("protoc");
-    let idl_path = manifest_dir.join("idl/interop.tars");
+    let idl_dir = manifest_dir.join("idl");
 
     let (tarsgo_dir, tarscpp_install_dir) = resolve_deps(&repo_root, &manifest_dir);
     eprintln!(
@@ -305,14 +307,11 @@ fn cross_language_3x3_rpc_matrix() {
     fs::create_dir_all(&bin_dir).expect("create bin dir");
     fs::create_dir_all(&runtime_dir).expect("create runtime dir");
 
-    // 1. Generate fresh Rust, Go, and C++ bindings using OUR OWN tarsc!
+    // Use the same compiler as the Cargo build script.
     eprintln!("[interop] generating Rust, Go, and C++ code via tarsc ...");
     run_checked(
-        Command::new("go")
-            .current_dir(&protoc_dir)
+        compiler::command(&repo_root, false)
             .args([
-                "run",
-                "./cmd/tarsc",
                 "-o",
                 &format!("rust:{}", gen_rust_dir.display()),
                 "-o",
@@ -320,7 +319,9 @@ fn cross_language_3x3_rpc_matrix() {
                 "-o",
                 &format!("cpp:{}", gen_cpp_dir.display()),
             ])
-            .arg(&idl_path),
+            .arg("-I")
+            .arg(&idl_dir)
+            .args(compiler::inputs(&idl_dir)),
         "tarsc codegen (rust + go + cpp)",
     );
 

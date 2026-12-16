@@ -24,6 +24,11 @@ jobs:
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install locked host compiler
+        env:
+          TARSC_MIRROR: ${{ vars.TARSC_MIRROR }}
+        run: sh scripts/install-tarsc.sh
+
       - name: Build workspace
         run: cargo build --workspace --all-targets
 
@@ -32,18 +37,3 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace
-
-  protoc:
-    name: Go protoc Build & Test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.22'
-
-      - name: Build & test protoc
-        working-directory: protoc
-        run: go build ./cmd/tarsc && go test ./...
