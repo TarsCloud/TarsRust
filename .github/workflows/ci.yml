@@ -12,7 +12,8 @@ env:
 jobs:
   rust:
     name: Rust Build, Clippy & Test
-    runs-on: ubuntu-latest
+    # Match TarsCpp CI. Its bundled GoogleTest 1.10 needs the GCC 11 headers.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
