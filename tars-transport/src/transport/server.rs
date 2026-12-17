@@ -577,9 +577,12 @@ impl TarsServer {
     {
         let queue_cap = self.config.queue_cap.clamp(64, 10_000_000);
         let (resp_tx, mut resp_rx) = mpsc::channel::<PacketBuf>(queue_cap);
-        let push_tx = resp_tx.clone();
+        // A retained push subscription must not keep the response queue open
+        // while shutdown drains the last in-flight RPCs.
+        let push_tx = resp_tx.downgrade();
         let push_writer = tars_core::context::PushWriter(Arc::new(move |frame| {
-            push_tx.try_send(PacketBuf::Single(frame.into())).map_err(|e| match e {
+            let tx = push_tx.upgrade().ok_or(TarsError::ConnectionClosed)?;
+            tx.try_send(PacketBuf::Single(frame.into())).map_err(|e| match e {
                 mpsc::error::TrySendError::Full(_) => TarsError::QueueFull,
                 mpsc::error::TrySendError::Closed(_) => TarsError::ConnectionClosed,
             })
