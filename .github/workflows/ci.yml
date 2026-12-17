@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, codex/tarsc-v1 ]
   pull_request:
     branches: [ main, master ]
 
