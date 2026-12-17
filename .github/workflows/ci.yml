@@ -35,5 +35,21 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - uses: actions/checkout@v4
+        with:
+          repository: TarsCloud/TarsGo
+          ref: 0ea4d005b09796319e3ddf9fdb6d32e207e6478e
+          path: target/interop-deps/TarsGo
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TarsCloud/TarsCpp
+          ref: d54718e6dd30053522e5f3f5f64027cdc1bfe94e
+          path: target/interop-deps/TarsCpp
+          persist-credentials: false
+          submodules: true
+      - name: Prepare pinned Go and C++ SDKs for the RPC matrix
+        run: bash examples/interop/prepare_deps.sh
+
       - name: Run tests
         run: cargo test --workspace
