@@ -24,10 +24,12 @@ impl ServerInfo {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut info = Self::default();
-        info.application = reader.read_string(0, true)?;
-        info.server_name = reader.read_string(1, true)?;
-        info.pid = reader.read_int32(2, true)?;
+        let mut info = Self {
+            application: reader.read_string(0, true)?,
+            server_name: reader.read_string(1, true)?,
+            pid: reader.read_int32(2, true)?,
+            ..Default::default()
+        };
         reader.read_string_into(&mut info.adapter, 3, false)?;
         Ok(info)
     }

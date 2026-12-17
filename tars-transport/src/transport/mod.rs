@@ -183,6 +183,8 @@ pub trait ClientProtocol: Send + Sync {
 }
 
 /// Server protocol interface for request handling
+// async_trait already marks its boxed futures as must_use.
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait ServerProtocolHandler: Send + Sync + 'static {
     /// Parse package boundary

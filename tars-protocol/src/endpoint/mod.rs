@@ -656,7 +656,7 @@ mod tests {
         assert_eq!(back.key, "tcp -h 10.0.0.2 -p 9000 -t 4000");
 
         let mut epf2 = epf.clone();
-        assert!(is_equal(&[epf.clone()], &[epf2.clone()]));
+        assert!(is_equal(std::slice::from_ref(&epf), &[epf2.clone()]));
         epf2.weight = 60;
         assert!(!is_equal(&[epf], &[epf2]));
     }

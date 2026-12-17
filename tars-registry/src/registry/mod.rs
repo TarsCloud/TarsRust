@@ -299,6 +299,8 @@ const REGISTRY_FAIL_THRESHOLD: i32 = 1; // Open immediately on first failure
 const REGISTRY_RECOVER_INTERVAL: i64 = 30;
 
 /// Registrar trait for service registration and discovery
+// async_trait already marks its boxed futures as must_use.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait Registrar: Send + Sync {
     /// Register a servant instance

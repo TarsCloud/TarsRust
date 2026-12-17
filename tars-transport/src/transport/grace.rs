@@ -500,10 +500,8 @@ pub fn grace_restart() -> Result<u32> {
 
                 // Pass 2: dup2 each staged FD onto its exact target FD and clear FD_CLOEXEC
                 for &(safe_src, target) in &staged {
-                    if safe_src != target {
-                        if unix_sys::dup2(safe_src, target) < 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
+                    if safe_src != target && unix_sys::dup2(safe_src, target) < 0 {
+                        return Err(std::io::Error::last_os_error());
                     }
                     let flags = unix_sys::fcntl(target, unix_sys::F_GETFD);
                     if flags >= 0 {

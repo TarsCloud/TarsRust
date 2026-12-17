@@ -50,14 +50,16 @@ impl StatMicMsgHead {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut head = StatMicMsgHead::default();
-        head.master_name = reader.read_string(0, true)?;
-        head.slave_name = reader.read_string(1, true)?;
-        head.interface_name = reader.read_string(2, true)?;
-        head.master_ip = reader.read_string(3, true)?;
-        head.slave_ip = reader.read_string(4, true)?;
-        head.slave_port = reader.read_int32(5, true)?;
-        head.return_value = reader.read_int32(6, true)?;
+        let mut head = StatMicMsgHead {
+            master_name: reader.read_string(0, true)?,
+            slave_name: reader.read_string(1, true)?,
+            interface_name: reader.read_string(2, true)?,
+            master_ip: reader.read_string(3, true)?,
+            slave_ip: reader.read_string(4, true)?,
+            slave_port: reader.read_int32(5, true)?,
+            return_value: reader.read_int32(6, true)?,
+            ..Default::default()
+        };
         reader.read_string_into(&mut head.slave_set_name, 7, false)?;
         reader.read_string_into(&mut head.slave_set_area, 8, false)?;
         reader.read_string_into(&mut head.slave_set_id, 9, false)?;

@@ -16,9 +16,10 @@ pub const AUTH_DEC_FAIL: i32 = -105;
 pub const AUTH_ERROR: i32 = -106;
 
 /// Authentication state enum preserving unknown/user-defined discriminants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum AuthState {
     Init,
+    #[default]
     Succ,
     ProtoErr,
     WrongObj,
@@ -28,12 +29,6 @@ pub enum AuthState {
     DecFail,
     Error,
     Other(i32),
-}
-
-impl Default for AuthState {
-    fn default() -> Self {
-        AuthState::Succ
-    }
 }
 
 impl AuthState {
@@ -170,10 +165,12 @@ impl BasicAuthPackage {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut pkg = Self::default();
-        pkg.s_obj_name = reader.read_string(1, true)?;
-        pkg.s_access_key = reader.read_string(2, true)?;
-        pkg.i_time = reader.read_int64(3, true)?;
+        let mut pkg = Self {
+            s_obj_name: reader.read_string(1, true)?,
+            s_access_key: reader.read_string(2, true)?,
+            i_time: reader.read_int64(3, true)?,
+            ..Default::default()
+        };
         reader.read_string_into(&mut pkg.s_hash_method, 4, false)?;
         reader.read_string_into(&mut pkg.s_signature, 5, false)?;
         Ok(pkg)

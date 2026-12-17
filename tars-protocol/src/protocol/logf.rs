@@ -74,11 +74,13 @@ impl LogInfo {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut info = LogInfo::default();
-        info.appname = reader.read_string(0, true)?;
-        info.servername = reader.read_string(1, true)?;
-        info.filename = reader.read_string(2, true)?;
-        info.format = reader.read_string(3, true)?;
+        let mut info = LogInfo {
+            appname: reader.read_string(0, true)?,
+            servername: reader.read_string(1, true)?,
+            filename: reader.read_string(2, true)?,
+            format: reader.read_string(3, true)?,
+            ..Default::default()
+        };
         reader.read_string_into(&mut info.setdivision, 4, false)?;
         reader.read_bool_into(&mut info.has_suffix, 5, false)?;
         reader.read_bool_into(&mut info.has_app_prefix, 6, false)?;

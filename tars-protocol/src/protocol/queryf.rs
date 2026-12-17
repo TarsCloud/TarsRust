@@ -60,12 +60,14 @@ impl EndpointF {
 
     /// Decode struct fields, propagating codec errors on optional tags.
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut ep = EndpointF::default();
-        ep.host = reader.read_string(0, true)?;
-        ep.port = reader.read_int32(1, true)?;
-        ep.timeout = reader.read_int32(2, true)?;
-        ep.istcp = reader.read_int32(3, true)?;
-        ep.grid = reader.read_int32(4, true)?;
+        let mut ep = EndpointF {
+            host: reader.read_string(0, true)?,
+            port: reader.read_int32(1, true)?,
+            timeout: reader.read_int32(2, true)?,
+            istcp: reader.read_int32(3, true)?,
+            grid: reader.read_int32(4, true)?,
+            ..Default::default()
+        };
         reader.read_int32_into(&mut ep.groupworkid, 5, false)?;
         reader.read_int32_into(&mut ep.grouprealid, 6, false)?;
         reader.read_string_into(&mut ep.set_id, 7, false)?;
