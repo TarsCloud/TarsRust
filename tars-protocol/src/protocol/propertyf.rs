@@ -56,10 +56,12 @@ impl StatPropMsgHead {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut head = Self::default();
-        head.module_name = reader.read_string(0, true)?;
-        head.ip = reader.read_string(1, true)?;
-        head.property_name = reader.read_string(2, true)?;
+        let mut head = Self {
+            module_name: reader.read_string(0, true)?,
+            ip: reader.read_string(1, true)?,
+            property_name: reader.read_string(2, true)?,
+            ..Default::default()
+        };
         reader.read_string_into(&mut head.set_name, 3, false)?;
         reader.read_string_into(&mut head.set_area, 4, false)?;
         reader.read_string_into(&mut head.set_id, 5, false)?;

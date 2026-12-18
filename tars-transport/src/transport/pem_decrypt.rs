@@ -55,7 +55,7 @@ pub fn decrypt_pem_data(pem_data: &[u8], password: &[u8]) -> Result<Vec<u8>> {
         .split_once(',')
         .ok_or_else(|| TarsError::Config(format!("Malformed DEK-Info header: {}", dek_info)))?;
 
-    let cipher = Cipher::from_name(cipher_name.trim())?;
+    let cipher = CbcCipher::from_name(cipher_name.trim())?;
     let iv = hex_decode(iv_hex.trim())?;
     if iv.len() != cipher.block_size() {
         return Err(TarsError::Config(format!(
@@ -75,22 +75,22 @@ pub fn decrypt_pem_data(pem_data: &[u8], password: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Cipher {
-    Aes128Cbc,
-    Aes192Cbc,
-    Aes256Cbc,
-    DesEde3Cbc,
-    DesCbc,
+enum CbcCipher {
+    Aes128,
+    Aes192,
+    Aes256,
+    DesEde3,
+    Des,
 }
 
-impl Cipher {
+impl CbcCipher {
     fn from_name(name: &str) -> Result<Self> {
         match name.to_ascii_uppercase().as_str() {
-            "AES-128-CBC" => Ok(Self::Aes128Cbc),
-            "AES-192-CBC" => Ok(Self::Aes192Cbc),
-            "AES-256-CBC" => Ok(Self::Aes256Cbc),
-            "DES-EDE3-CBC" => Ok(Self::DesEde3Cbc),
-            "DES-CBC" => Ok(Self::DesCbc),
+            "AES-128-CBC" => Ok(Self::Aes128),
+            "AES-192-CBC" => Ok(Self::Aes192),
+            "AES-256-CBC" => Ok(Self::Aes256),
+            "DES-EDE3-CBC" => Ok(Self::DesEde3),
+            "DES-CBC" => Ok(Self::Des),
             other => Err(TarsError::Config(format!(
                 "Unsupported PEM encryption cipher: {}",
                 other
@@ -100,23 +100,25 @@ impl Cipher {
 
     fn key_len(self) -> usize {
         match self {
-            Self::Aes128Cbc => 16,
-            Self::Aes192Cbc => 24,
-            Self::Aes256Cbc => 32,
-            Self::DesEde3Cbc => 24,
-            Self::DesCbc => 8,
+            Self::Aes128 => 16,
+            Self::Aes192 => 24,
+            Self::Aes256 => 32,
+            Self::DesEde3 => 24,
+            Self::Des => 8,
         }
     }
 
     fn block_size(self) -> usize {
         match self {
-            Self::Aes128Cbc | Self::Aes192Cbc | Self::Aes256Cbc => 16,
-            Self::DesEde3Cbc | Self::DesCbc => 8,
+            Self::Aes128 | Self::Aes192 | Self::Aes256 => 16,
+            Self::DesEde3 | Self::Des => 8,
         }
     }
 }
 
-fn parse_first_pem_block(text: &str) -> Option<(String, Vec<(String, String)>, String)> {
+type PemBlock = (String, Vec<(String, String)>, String);
+
+fn parse_first_pem_block(text: &str) -> Option<PemBlock> {
     let mut lines = text.lines();
     let label = loop {
         let line = lines.next()?.trim();
@@ -228,7 +230,7 @@ fn b64_val(b: u8) -> Result<u8> {
 
 fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0];
         let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
@@ -266,7 +268,7 @@ fn evp_bytes_to_key_md5(password: &[u8], salt: &[u8], key_len: usize) -> Vec<u8>
     derived
 }
 
-fn decrypt_cbc(cipher: Cipher, key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
+fn decrypt_cbc(cipher: CbcCipher, key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
     let bs = cipher.block_size();
     if ciphertext.is_empty() || ciphertext.len() % bs != 0 {
         return Err(TarsError::Config(
@@ -278,7 +280,7 @@ fn decrypt_cbc(cipher: Cipher, key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Resu
     let mut prev_block = iv.to_vec();
 
     match cipher {
-        Cipher::Aes128Cbc | Cipher::Aes192Cbc | Cipher::Aes256Cbc => {
+        CbcCipher::Aes128 | CbcCipher::Aes192 | CbcCipher::Aes256 => {
             let aes = AesKey::new(key)?;
             for block in ciphertext.chunks_exact(16) {
                 let mut dec = [0u8; 16];
@@ -291,7 +293,7 @@ fn decrypt_cbc(cipher: Cipher, key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Resu
                 prev_block.copy_from_slice(block);
             }
         }
-        Cipher::DesCbc => {
+        CbcCipher::Des => {
             let ks = des_key_schedule(&key[0..8]);
             for block in ciphertext.chunks_exact(8) {
                 let mut dec = des_block(block, &ks, true);
@@ -302,7 +304,7 @@ fn decrypt_cbc(cipher: Cipher, key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Resu
                 prev_block.copy_from_slice(block);
             }
         }
-        Cipher::DesEde3Cbc => {
+        CbcCipher::DesEde3 => {
             let ks1 = des_key_schedule(&key[0..8]);
             let ks2 = des_key_schedule(&key[8..16]);
             let ks3 = des_key_schedule(&key[16..24]);
@@ -415,13 +417,13 @@ fn decrypt_pkcs8_pbes2(der: &[u8], password: &[u8]) -> Result<Vec<u8>> {
     // Parse encryption scheme
     let (enc_oid, enc_params) = read_der_tlv(enc_seq, 0x06)?;
     let cipher = if enc_oid == OID_AES128_CBC {
-        Cipher::Aes128Cbc
+        CbcCipher::Aes128
     } else if enc_oid == OID_AES192_CBC {
-        Cipher::Aes192Cbc
+        CbcCipher::Aes192
     } else if enc_oid == OID_AES256_CBC {
-        Cipher::Aes256Cbc
+        CbcCipher::Aes256
     } else if enc_oid == OID_DES_EDE3_CBC {
-        Cipher::DesEde3Cbc
+        CbcCipher::DesEde3
     } else {
         return Err(TarsError::Config("Unsupported PBES2 encryption cipher".into()));
     };
@@ -476,7 +478,7 @@ fn pbkdf2(prf: Prf, password: &[u8], salt: &[u8], iterations: u32, dk_len: usize
         Prf::HmacSha1 => 20,
         Prf::HmacSha256 => 32,
     };
-    let blocks = (dk_len + hash_len - 1) / hash_len;
+    let blocks = dk_len.div_ceil(hash_len);
     let mut out = Vec::with_capacity(blocks * hash_len);
     for block_idx in 1..=(blocks as u32) {
         let mut msg = Vec::with_capacity(salt.len() + 4);
@@ -1014,11 +1016,11 @@ fn des_key_schedule(key: &[u8]) -> [u64; 16] {
 fn des_feistel(r: u32, subkey: u64) -> u32 {
     let expanded = permute(r as u64, 32, &DES_E) ^ subkey;
     let mut out = 0u32;
-    for i in 0..8 {
+    for (i, sbox) in DES_SBOX.iter().enumerate() {
         let chunk = ((expanded >> (42 - 6 * i)) & 0x3f) as usize;
         let row = ((chunk & 0x20) >> 4) | (chunk & 1);
         let col = (chunk >> 1) & 0x0f;
-        let val = DES_SBOX[i][row * 16 + col] as u32;
+        let val = sbox[row * 16 + col] as u32;
         out = (out << 4) | val;
     }
     permute(out as u64, 32, &DES_P) as u32

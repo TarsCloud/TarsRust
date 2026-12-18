@@ -30,11 +30,13 @@ impl ConfigInfo {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut info = Self::default();
-        info.appname = reader.read_string(0, true)?;
-        info.servername = reader.read_string(1, true)?;
-        info.filename = reader.read_string(2, true)?;
-        info.b_app_only = reader.read_bool(3, true)?;
+        let mut info = Self {
+            appname: reader.read_string(0, true)?,
+            servername: reader.read_string(1, true)?,
+            filename: reader.read_string(2, true)?,
+            b_app_only: reader.read_bool(3, true)?,
+            ..Default::default()
+        };
         reader.read_string_into(&mut info.host, 4, false)?;
         reader.read_string_into(&mut info.setdivision, 5, false)?;
         Ok(info)
@@ -103,8 +105,10 @@ impl GetConfigListInfo {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut info = Self::default();
-        info.appname = reader.read_string(0, true)?;
+        let mut info = Self {
+            appname: reader.read_string(0, true)?,
+            ..Default::default()
+        };
         reader.read_string_into(&mut info.servername, 1, false)?;
         reader.read_bool_into(&mut info.b_app_only, 2, false)?;
         reader.read_string_into(&mut info.host, 3, false)?;

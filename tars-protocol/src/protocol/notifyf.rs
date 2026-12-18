@@ -4,18 +4,13 @@ use tars_core::codec::{Buffer, Reader, TarsDecode, TarsEncode, TarsStruct};
 use tars_core::Result;
 
 /// Notification severity level (`enum NOTIFYLEVEL` in `NotifyF.tars`)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum NotifyLevel {
+    #[default]
     NotifyNormal,
     NotifyWarn,
     NotifyError,
     Other(i32),
-}
-
-impl Default for NotifyLevel {
-    fn default() -> Self {
-        NotifyLevel::NotifyNormal
-    }
 }
 
 impl NotifyLevel {
@@ -39,17 +34,12 @@ impl NotifyLevel {
 }
 
 /// Report type (`enum ReportType` in `NotifyF.tars`)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReportType {
+    #[default]
     Report,
     Notify,
     Other(i32),
-}
-
-impl Default for ReportType {
-    fn default() -> Self {
-        ReportType::Report
-    }
 }
 
 impl ReportType {
@@ -105,13 +95,15 @@ impl ReportInfo {
     }
 
     pub fn decode(reader: &mut Reader) -> Result<Self> {
-        let mut info = Self::default();
-        info.e_type = ReportType::from_i32(reader.read_int32(1, true)?);
-        info.s_app = reader.read_string(2, true)?;
-        info.s_set = reader.read_string(3, true)?;
-        info.s_container = reader.read_string(4, true)?;
-        info.s_server = reader.read_string(5, true)?;
-        info.s_message = reader.read_string(6, true)?;
+        let mut info = Self {
+            e_type: ReportType::from_i32(reader.read_int32(1, true)?),
+            s_app: reader.read_string(2, true)?,
+            s_set: reader.read_string(3, true)?,
+            s_container: reader.read_string(4, true)?,
+            s_server: reader.read_string(5, true)?,
+            s_message: reader.read_string(6, true)?,
+            ..Default::default()
+        };
         reader.read_string_into(&mut info.s_thread_id, 7, false)?;
         let mut level_raw = info.e_level.as_i32();
         if reader.read_int32_into(&mut level_raw, 8, false)? {

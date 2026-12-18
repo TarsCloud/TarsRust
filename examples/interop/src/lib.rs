@@ -1,15 +1,4 @@
-#[allow(
-    dead_code,
-    unused_imports,
-    unused_mut,
-    unused_variables,
-    non_snake_case,
-    non_camel_case_types,
-    clippy::all
-)]
-pub mod interop {
-    include!(concat!(env!("OUT_DIR"), "/interop_inc.rs"));
-}
+include!(concat!(env!("OUT_DIR"), "/generated_modules.inc"));
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -247,15 +236,17 @@ pub async fn run_rust_client_suite(host_port: &str) -> Result<()> {
     assert_eq!(out_items, in_items);
 
     // 5a. checkOptionalDefaults (defaults omitted on wire)
-    let mut partial = ComplexPayload::default();
-    partial.flag = false;
-    partial.b_val = 1;
-    partial.s_val = 2;
-    partial.i_val = 303;
-    partial.l_val = 4;
-    partial.f_val = 0.5;
-    partial.d_val = 1.5;
-    partial.str_val = "req-only".to_string();
+    let mut partial = ComplexPayload {
+        flag: false,
+        b_val: 1,
+        s_val: 2,
+        i_val: 303,
+        l_val: 4,
+        f_val: 0.5,
+        d_val: 1.5,
+        str_val: "req-only".to_string(),
+        ..Default::default()
+    };
     let (seen_ival, seen_opt_int, seen_opt_str, seen_color) = client
         .check_optional_defaults(Context::new(), partial.clone())
         .await?;
@@ -291,13 +282,13 @@ pub async fn run_rust_client_suite(host_port: &str) -> Result<()> {
     let mut observed = before;
     for _ in 0..100 {
         observed = client.get_oneway_count(Context::new()).await?;
-        if observed >= before + 1 {
+        if observed > before {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        observed >= before + 1,
+        observed > before,
         "oneway call was not observed by server: before={}, after={}",
         before,
         observed

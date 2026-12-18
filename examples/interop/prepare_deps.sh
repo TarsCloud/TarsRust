@@ -49,19 +49,17 @@ if [ ! -f "$TARSCPP_INSTALL_DIR/lib/libtarsservant.a" ] || [ ! -f "$TARSCPP_INST
     -DTARS_PROTOBUF=OFF
 
   JOBS="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
-  cmake --build "$TARSCPP_DIR/build" --target tarsutil tars2cpp tarsservant TUP-TARS -j"$JOBS"
+  cmake --build "$TARSCPP_DIR/build" --target tarsutil tarsservant TUP-TARS -j"$JOBS"
 
   # Stage headers and static libraries directly (avoids upstream install writing to $HOME/tarsproto)
-  rm -rf "$TARSCPP_INSTALL_DIR"
-  mkdir -p "$TARSCPP_INSTALL_DIR"/{include,lib,bin}
+  mkdir -p "$TARSCPP_INSTALL_DIR"/{include,lib}
   cp -R "$TARSCPP_DIR/util/include/util" \
         "$TARSCPP_DIR/servant/servant" \
         "$TARSCPP_DIR/servant/promise" \
         "$TARSCPP_DIR/servant/tup" \
         "$TARSCPP_DIR/servant/jmem" \
         "$TARSCPP_INSTALL_DIR/include/"
-  cp "$TARSCPP_DIR/build/lib/"libtars{util,servant,sparse}.a "$TARSCPP_INSTALL_DIR/lib/"
-  cp "$TARSCPP_DIR/build/bin/tars2cpp" "$TARSCPP_INSTALL_DIR/bin/"
+  cp "$TARSCPP_DIR/build/lib/"libtars{util,servant}.a "$TARSCPP_INSTALL_DIR/lib/"
 else
   echo "[prepare_deps] Using existing TarsCpp install at $TARSCPP_INSTALL_DIR"
 fi

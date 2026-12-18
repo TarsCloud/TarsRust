@@ -19,8 +19,8 @@ use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::task::{Poll, Wake, Waker};
+use std::sync::Arc;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
@@ -179,21 +179,6 @@ fn fill_iov_slices<'a>(
         }
     }
     n
-}
-
-/// Safe zero-cost no-op `Waker` used for optimistic single synchronous inline polling.
-/// If a future returns `Poll::Pending`, it is immediately promoted to `tokio::spawn` whose
-/// first poll registers the spawned task's real `Waker` per Rust's `Future::poll` contract.
-struct NoopWake;
-
-impl Wake for NoopWake {
-    fn wake(self: Arc<Self>) {}
-    fn wake_by_ref(self: &Arc<Self>) {}
-}
-
-fn noop_waker() -> &'static Waker {
-    static WAKER: OnceLock<Waker> = OnceLock::new();
-    WAKER.get_or_init(|| Waker::from(Arc::new(NoopWake)))
 }
 
 /// Apply an optional timeout: `Duration::ZERO` means no deadline (matching TarsGo).
@@ -592,6 +577,16 @@ impl TarsServer {
     {
         let queue_cap = self.config.queue_cap.clamp(64, 10_000_000);
         let (resp_tx, mut resp_rx) = mpsc::channel::<PacketBuf>(queue_cap);
+        // A retained push subscription must not keep the response queue open
+        // while shutdown drains the last in-flight RPCs.
+        let push_tx = resp_tx.downgrade();
+        let push_writer = tars_core::context::PushWriter(Arc::new(move |frame| {
+            let tx = push_tx.upgrade().ok_or(TarsError::ConnectionClosed)?;
+            tx.try_send(PacketBuf::Single(frame.into())).map_err(|e| match e {
+                mpsc::error::TrySendError::Full(_) => TarsError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => TarsError::ConnectionClosed,
+            })
+        }));
         let write_timeout = self.config.write_timeout;
         let handle_timeout = self.config.handle_timeout;
         let read_timeout = self.config.read_timeout;
@@ -763,6 +758,7 @@ impl TarsServer {
                                     batch_now,
                                 ),
                             };
+                            ctx.bind_push_writer(conn_id, push_writer.clone());
                             if !ts_is_fresh {
                                 ctx.clear_fresh_recv_ts();
                             }
@@ -775,7 +771,7 @@ impl TarsServer {
 
                             let mut fut =
                                 Arc::clone(&self.protocol).invoke_packet_owned(ctx, pkg);
-                            let mut poll_cx = std::task::Context::from_waker(noop_waker());
+                            let mut poll_cx = std::task::Context::from_waker(Waker::noop());
 
                             match fut.as_mut().poll(&mut poll_cx) {
                                 Poll::Ready((mut done_ctx, response)) => {
@@ -874,7 +870,7 @@ impl TarsServer {
                 // Optimistic non-blocking flush: drains in 1 `writev` on the 99.99% fast path
                 // without ever blocking `read_half` when the socket send buffer is full!
                 if !pending_writes.is_empty() {
-                    let mut noop_cx = std::task::Context::from_waker(noop_waker());
+                    let mut noop_cx = std::task::Context::from_waker(Waker::noop());
                     match poll_write_packet_queue(
                         &mut write_half,
                         &mut pending_writes,
@@ -1020,7 +1016,7 @@ impl TarsServer {
                             Err(_) => break,
                         }
                     }
-                    let mut noop_cx = std::task::Context::from_waker(noop_waker());
+                    let mut noop_cx = std::task::Context::from_waker(Waker::noop());
                     match poll_write_packet_queue(
                         &mut write_half,
                         &mut pending_writes,
@@ -1108,8 +1104,8 @@ impl TarsServer {
 
         let drain_timeout = self.config.gracedown_timeout;
         let _ = optional_timeout(drain_timeout, async {
-            if !pending_writes.is_empty() {
-                if poll_fn(|cx| {
+            if !pending_writes.is_empty()
+                && poll_fn(|cx| {
                     poll_write_packet_queue(
                         &mut write_half,
                         &mut pending_writes,
@@ -1120,10 +1116,9 @@ impl TarsServer {
                 })
                 .await
                 .is_err()
-                {
-                    let _ = write_half.shutdown().await;
-                    return;
-                }
+            {
+                let _ = write_half.shutdown().await;
+                return;
             }
             let mut drain_batch: Vec<PacketBuf> = Vec::with_capacity(MAX_PACKET_BATCH);
             while let Some(first) = resp_rx.recv().await {

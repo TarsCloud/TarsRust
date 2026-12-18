@@ -31,6 +31,18 @@ tars = { git = "https://github.com/TarsCloud/TarsRust" }
 tokio = { version = "1.35", features = ["full"] }
 ```
 
+## External IDL compiler (preview)
+
+Run `sh scripts/install-tarsc.sh` from the Rust checkout before the first build.
+
+```bash
+set -e
+unset TARSC_EXECUTABLE TARSC_BIN
+cargo build --locked -p tars-interop
+```
+
+Cargo tracks both override variables, the compiler and examples/interop/idl recursively. Use unique snake_case filenames that are valid Rust module names. Generated sibling modules live in OUT_DIR. The resolver verifies PATH and cache entries against tarsc.lock. Conflicting or missing overrides fail. Adding --offline requires cached crates. The separate cross_lang_interop test still needs Go, C++ and their runtimes (TARSGO_DIR and TARSCPP_INSTALL_DIR).
+
 ## Quick Start
 
 ### Client Example
@@ -395,3 +407,12 @@ This project is licensed under the BSD-3-Clause License - see the [LICENSE](LICE
 - [TarsCpp](https://github.com/TarsCloud/TarsCpp) - C++ implementation
 - [TarsJava](https://github.com/TarsCloud/TarsJava) - Java implementation
 - [TarsPHP](https://github.com/TarsCloud/TarsPHP) - PHP implementation
+
+
+### Install the IDL compiler
+
+Before generating code, run `sh scripts/install-tarsc.sh` or `.\scripts\install-tarsc.ps1` in Windows PowerShell. The installer verifies the host tool against `tarsc.lock` and shares it through `~/.tars/versions` or `TARSC_CACHE_DIR`. For offline use, pass `--assets DIRECTORY` (PowerShell `-Assets DIRECTORY`) with the matching ZIP.
+
+## TARS v1 Push Callback
+
+With a regenerated proxy use `proxy.set_typed_push_callback::<PushNotice, _>(handler)` to receive decoded values as Result. For raw bytes use `proxy.proxy().set_push_callback(callback)`. A regular TCP servant can encode bare fields with TarsStruct::write_to and call `PushServer::send_current(ctx, &buf.into_bytes())`. Handle QueueFull and ConnectionClosed explicitly.

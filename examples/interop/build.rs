@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+mod compiler;
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -10,29 +10,38 @@ fn main() {
         .and_then(|p| p.parent())
         .expect("workspace root")
         .to_path_buf();
-    let protoc_dir = repo_root.join("protoc");
-    let idl_path = manifest_dir.join("idl").join("interop.tars");
+    let idl_dir = manifest_dir.join("idl");
+    let inputs = compiler::inputs(&idl_dir);
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
 
-    println!("cargo:rerun-if-changed={}", idl_path.display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        protoc_dir
-            .join("pkg/generator/rust/generator.go")
-            .display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        protoc_dir.join("cmd/tarsc/main.go").display()
-    );
+    println!("cargo:rerun-if-changed=compiler.rs");
+    println!("cargo:rerun-if-changed=idl");
+
+    let mut modules = String::new();
+    let mut names = std::collections::HashSet::new();
+    for file in &inputs {
+        let name = file.file_stem().unwrap().to_str().expect("UTF-8 IDL name");
+        assert!(
+            name.starts_with(|c: char| c.is_ascii_lowercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'),
+            "use snake_case IDL filenames in this example: {}",
+            file.display()
+        );
+        assert!(names.insert(name), "duplicate IDL basename: {name}");
+        let generated = out_dir.join(format!("{name}.rs"));
+        modules.push_str(&format!("#[path = {generated:?}] pub mod {name};\n"));
+    }
 
     let out_arg = format!("rust:{}", out_dir.display());
-    let output = Command::new("go")
-        .current_dir(&protoc_dir)
-        .args(["run", "./cmd/tarsc", "-o", &out_arg])
-        .arg(&idl_path)
+    let output = compiler::command(&repo_root, true)
+        .args(["-o", &out_arg])
+        .arg("-I")
+        .arg(&idl_dir)
+        .args(&inputs)
         .output()
-        .expect("failed to invoke `go run ./cmd/tarsc` to generate Rust bindings");
+        .expect("failed to execute the selected Tars compiler");
 
     if !output.status.success() {
         panic!(
@@ -42,19 +51,6 @@ fn main() {
         );
     }
 
-    let generated_path = out_dir.join("interop.rs");
-    let generated = fs::read_to_string(&generated_path).expect("read generated interop.rs");
-
-    // Strip file-level inner `#![allow(...)]` attribute so the generated file can be
-    // included cleanly inside `pub mod interop { include!(...); }` in src/lib.rs.
-    let mut sanitized = String::with_capacity(generated.len());
-    for line in generated.lines() {
-        if line.trim_start().starts_with("#![allow(") {
-            sanitized.push_str("// stripped inner allow attribute for include!\n");
-        } else {
-            sanitized.push_str(line);
-            sanitized.push('\n');
-        }
-    }
-    fs::write(out_dir.join("interop_inc.rs"), sanitized).expect("write interop_inc.rs");
+    // Path modules retain tarsc's inner attributes and support super::peer imports.
+    fs::write(out_dir.join("generated_modules.inc"), modules).expect("write module list");
 }

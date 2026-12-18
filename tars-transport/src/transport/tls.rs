@@ -153,7 +153,7 @@ pub fn create_server_tls_config(
 ///
 /// # Arguments
 /// * `ca` - Optional path to CA certificate PEM file. When empty, server certificate verification
-///          is skipped (matching TarsGo's `insecureSkipVerify = true` when `ca == ""`).
+///   is skipped (matching TarsGo's `insecureSkipVerify = true` when `ca == ""`).
 /// * `cert` - Optional path to client certificate PEM file (for mTLS; empty to disable client auth)
 /// * `key` - Optional path to client private key PEM file (required when `cert` is non-empty)
 /// * `ciphers` - Optional password to decrypt encrypted client PEM key; empty if unencrypted

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, codex/tarsc-v1 ]
   pull_request:
     branches: [ main, master ]
 
@@ -12,7 +12,8 @@ env:
 jobs:
   rust:
     name: Rust Build, Clippy & Test
-    runs-on: ubuntu-latest
+    # Match TarsCpp CI. Its bundled GoogleTest 1.10 needs the GCC 11 headers.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -24,26 +25,32 @@ jobs:
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install locked host compiler
+        env:
+          TARSC_MIRROR: ${{ vars.TARSC_MIRROR }}
+        run: sh scripts/install-tarsc.sh
+
       - name: Build workspace
         run: cargo build --workspace --all-targets
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - uses: actions/checkout@v4
+        with:
+          repository: TarsCloud/TarsGo
+          ref: 8a90a0c6a36f60f11b5d1f5ab54553d7867fa621
+          path: target/interop-deps/TarsGo
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TarsCloud/TarsCpp
+          ref: 1f6e9ed3b5d5b9eb5316b1a288511e05069fdb07
+          path: target/interop-deps/TarsCpp
+          persist-credentials: false
+          submodules: true
+      - name: Prepare pinned Go and C++ SDKs for the RPC matrix
+        run: bash examples/interop/prepare_deps.sh
+
       - name: Run tests
         run: cargo test --workspace
-
-  protoc:
-    name: Go protoc Build & Test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.22'
-
-      - name: Build & test protoc
-        working-directory: protoc
-        run: go build ./cmd/tarsc && go test ./...

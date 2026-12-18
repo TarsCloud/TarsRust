@@ -44,7 +44,7 @@ const OVERFLOW_ID_MASK: u32 = 0x3FFF_FFFF;
 
 #[inline(always)]
 fn encode_slot_id(slot_idx: u16, gen: u32) -> i32 {
-    debug_assert!(gen >= 1 && gen <= SLOT_GEN_MASK);
+    debug_assert!((1..=SLOT_GEN_MASK).contains(&gen));
     debug_assert!((slot_idx as u32) <= SLOT_INDEX_MASK);
     ((gen << SLOT_INDEX_BITS) | (slot_idx as u32)) as i32
 }
@@ -2034,10 +2034,7 @@ mod tests {
                 accepted_clone.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut buf = bytes::BytesMut::with_capacity(4096);
-                    loop {
-                        let Ok(n) = sock.read_buf(&mut buf).await else {
-                            break;
-                        };
+                    while let Ok(n) = sock.read_buf(&mut buf).await {
                         if n == 0 {
                             break;
                         }

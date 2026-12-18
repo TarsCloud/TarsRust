@@ -16,6 +16,16 @@ use parking_lot::RwLock;
 
 use crate::consts::{STATUS_DYED_KEY, STATUS_TRACE_KEY};
 
+/// Bounded, connection-local writer shared by server contexts.
+#[derive(Clone)]
+pub struct PushWriter(pub Arc<dyn Fn(Vec<u8>) -> crate::Result<()> + Send + Sync>);
+
+impl std::fmt::Debug for PushWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PushWriter")
+    }
+}
+
 /// Client-side hash routing parameters (aligned with TarsGo `ClientCurrent`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClientHash {
@@ -134,6 +144,7 @@ pub struct CurrentState {
     pub peer_addr: Option<SocketAddr>,
     /// Opaque connection identifier for raw connection hooks
     pub raw_conn_id: Option<u64>,
+    pub push_writer: Option<PushWriter>,
     /// Incoming/outgoing request status map
     pub req_status: Option<Box<HashMap<String, String>>>,
     /// Response status map written by server / received by client
@@ -267,6 +278,7 @@ impl Context {
             st.client_port = Some(client_port);
             st.peer_addr = None;
             st.raw_conn_id = None;
+            st.push_writer = None;
             if let Some(ref mut m) = st.req_status {
                 m.clear();
             }
@@ -726,6 +738,29 @@ impl Context {
     /// Get raw connection ID hook
     pub fn raw_conn_id(&self) -> Option<u64> {
         self.state.read().raw_conn_id
+    }
+
+    /// Called by the transport before dispatch. The fresh context is normally exclusive.
+    pub fn bind_push_writer(&mut self, id: u64, writer: PushWriter) {
+        if let Some(lock) = self.state.get_mut() {
+            let state = lock.get_mut();
+            state.raw_conn_id = Some(id);
+            state.push_writer = Some(writer);
+        } else {
+            let mut state = self.state.write();
+            state.raw_conn_id = Some(id);
+            state.push_writer = Some(writer);
+        }
+    }
+
+    pub fn send_push_frame(&self, frame: Vec<u8>) -> crate::Result<()> {
+        let writer = self
+            .state
+            .read()
+            .push_writer
+            .clone()
+            .ok_or(crate::TarsError::ConnectionClosed)?;
+        (writer.0)(frame)
     }
 
     // ---- Dyeing & Trace ----

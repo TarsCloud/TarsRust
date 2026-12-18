@@ -35,13 +35,7 @@ pub fn build_static_weight_list(endpoints: &[Endpoint]) -> Option<Vec<usize>> {
     }
 
     let (max_range, mut total_weight) = if min_weight > 0 {
-        let mut r = max_weight / min_weight;
-        if r < MIN_STATIC_WEIGHT_LIMIT {
-            r = MIN_STATIC_WEIGHT_LIMIT;
-        }
-        if r > MAX_STATIC_WEIGHT_LIMIT {
-            r = MAX_STATIC_WEIGHT_LIMIT;
-        }
+        let r = (max_weight / min_weight).clamp(MIN_STATIC_WEIGHT_LIMIT, MAX_STATIC_WEIGHT_LIMIT);
         (r, 0i32)
     } else {
         (1i32, 1i32)
