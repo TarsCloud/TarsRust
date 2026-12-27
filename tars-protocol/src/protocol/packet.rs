@@ -502,50 +502,47 @@ impl ResponsePacket {
         Ok(PacketBuf::composite(head, body, tail))
     }
 
-    /// Encode automatically into a zero-copy [`PacketBuf`], choosing TUP v3 layout when
-    /// `i_version == TUP_VERSION` (3) and standard `ResponsePacket` layout otherwise.
-    pub fn encode_auto_packet(self) -> Result<PacketBuf> {
-        if self.i_version == tars_core::consts::TUP_VERSION {
-            let req = RequestPacket {
-                i_version: self.i_version,
-                c_packet_type: self.c_packet_type,
-                i_message_type: self.i_message_type,
-                i_request_id: self.i_request_id,
-                s_servant_name: String::new(),
-                s_func_name: String::new(),
-                s_buffer: self.s_buffer,
-                i_timeout: 0,
-                context: self.context,
-                status: self.status,
-            };
-            req.encode_into_packet()
-        } else {
-            self.encode_into_packet()
+    // TUP replies use a RequestPacket envelope, including protocol errors.
+    fn into_tup(self) -> RequestPacket {
+        let mut status = self.status;
+        if self.i_ret != 0 {
+            status.insert("STATUS_RESULT_CODE".into(), self.i_ret.to_string());
+            status.insert("STATUS_RESULT_DESC".into(), self.s_result_desc);
         }
-    }
-
-    /// Encode a TUP v3 response using the `RequestPacket` wire layout
-    /// (matching TarsGo `tars/tarsprotocol.go:156-180`).
-    pub fn encode_tup(&self) -> Result<Vec<u8>> {
-        let req = RequestPacket {
+        RequestPacket {
             i_version: self.i_version,
             c_packet_type: self.c_packet_type,
             i_message_type: self.i_message_type,
             i_request_id: self.i_request_id,
             s_servant_name: String::new(),
             s_func_name: String::new(),
-            s_buffer: self.s_buffer.clone(),
+            s_buffer: if self.s_buffer.is_empty() {
+                Bytes::from_static(&[8, 12]) // empty attribute map
+            } else {
+                self.s_buffer
+            },
             i_timeout: 0,
-            context: self.context.clone(),
-            status: self.status.clone(),
-        };
-        req.encode()
+            context: self.context,
+            status,
+        }
     }
 
-    /// Encode automatically choosing `encode_tup()` when `i_version == TUP_VERSION` (3),
+    pub fn encode_auto_packet(self) -> Result<PacketBuf> {
+        if matches!(self.i_version, 2 | tars_core::consts::TUP_VERSION) {
+            self.into_tup().encode_into_packet()
+        } else {
+            self.encode_into_packet()
+        }
+    }
+
+    pub fn encode_tup(&self) -> Result<Vec<u8>> {
+        self.clone().into_tup().encode()
+    }
+
+    /// Encode automatically choosing `encode_tup()` for TUP v2/v3,
     /// otherwise standard `encode()`.
     pub fn encode_auto(&self) -> Result<Vec<u8>> {
-        if self.i_version == tars_core::consts::TUP_VERSION {
+        if matches!(self.i_version, 2 | tars_core::consts::TUP_VERSION) {
             self.encode_tup()
         } else {
             self.encode()
@@ -729,6 +726,24 @@ mod tests {
         );
         assert_eq!(decoded.status.get("k").map(String::as_str), Some("v"));
         assert_eq!(decoded.context.get("ck").map(String::as_str), Some("cv"));
+    }
+
+    #[test]
+    fn tup_errors_preserve_status_in_both_encoders() {
+        for version in [2, tars_core::consts::TUP_VERSION] {
+            let rsp = ResponsePacket::error(77, -1, "decode failed").with_meta(
+                version, 0, 0, HashMap::new(), HashMap::new(),
+            );
+            let copied = rsp.encode_auto().unwrap();
+            let segmented = rsp.encode_auto_packet().unwrap().to_vec();
+            for frame in [copied, segmented] {
+                let packet = RequestPacket::decode_framed(&frame).unwrap();
+                assert_eq!((packet.i_version, packet.i_request_id), (version, 77));
+                assert_eq!(packet.status["STATUS_RESULT_CODE"], "-1");
+                assert_eq!(packet.status["STATUS_RESULT_DESC"], "decode failed");
+                assert_eq!(&packet.s_buffer[..], &[8, 12]);
+            }
+        }
     }
 
     #[test]

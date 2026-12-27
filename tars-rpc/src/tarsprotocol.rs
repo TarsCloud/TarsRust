@@ -336,8 +336,17 @@ impl<D: TarsDispatch + 'static> TarsProtocol<D> {
         }
 
         // Short-circuit built-in health probe `tars_ping` without running business filters/dispatch.
-        if req.s_func_name == "tars_ping" {
-            let rsp = ResponsePacket::success(req.i_request_id, Bytes::new()).with_meta(
+        if req.i_version == 2 || req.s_func_name == "tars_ping" {
+            let rsp = if req.i_version == 2 {
+                ResponsePacket::error(
+                    req.i_request_id,
+                    consts::TARS_SERVER_DECODE_ERR,
+                    "unsupported TUP v2",
+                )
+            } else {
+                ResponsePacket::success(req.i_request_id, Bytes::new())
+            }
+            .with_meta(
                 req.i_version,
                 req.c_packet_type,
                 0,
