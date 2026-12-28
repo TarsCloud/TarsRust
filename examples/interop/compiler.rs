@@ -40,6 +40,7 @@ pub fn command(repo: &Path, track: bool) -> Command {
             "TARSC_EXECUTABLE",
             "TARSC_BIN",
             "TARSC_CACHE_DIR",
+            "TARSC_ASSETS_DIR",
             "TARSC_AUTO_INSTALL",
             "TARSC_OFFLINE",
             "TARSC_MIRROR",
