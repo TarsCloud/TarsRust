@@ -33,7 +33,7 @@ tokio = { version = "1.35", features = ["full"] }
 
 ## External IDL compiler (preview)
 
-Run `sh scripts/install-tarsc.sh` from the Rust checkout before the first build.
+The interop example installs tarsc on demand. For offline builds, set `TARSC_OFFLINE=1` or `CARGO_NET_OFFLINE=true` in the environment as well as caching dependencies.
 
 ```bash
 set -e
@@ -41,7 +41,7 @@ unset TARSC_EXECUTABLE TARSC_BIN
 cargo build --locked -p tars-interop
 ```
 
-Cargo tracks both override variables, the compiler and examples/interop/idl recursively. Use unique snake_case filenames that are valid Rust module names. Generated sibling modules live in OUT_DIR. The resolver verifies PATH and cache entries against tarsc.lock. Conflicting or missing overrides fail. Adding --offline requires cached crates. The separate cross_lang_interop test still needs Go, C++ and their runtimes (TARSGO_DIR and TARSCPP_INSTALL_DIR).
+Cargo tracks the compiler environment variables, the compiler and examples/interop/idl recursively. Use unique snake_case filenames that are valid Rust module names. Generated sibling modules live in OUT_DIR. The resolver verifies PATH and cache entries against tarsc.lock. Conflicting or missing overrides fail. Adding --offline requires cached crates. The separate cross_lang_interop test still needs Go, C++ and their runtimes (TARSGO_DIR and TARSCPP_INSTALL_DIR).
 
 ## Quick Start
 
@@ -411,7 +411,7 @@ This project is licensed under the BSD-3-Clause License - see the [LICENSE](LICE
 
 ### Install the IDL compiler
 
-Before generating code, run `sh scripts/install-tarsc.sh` or `.\scripts\install-tarsc.ps1` in Windows PowerShell. The installer verifies the host tool against `tarsc.lock` and shares it through `~/.tars/versions` or `TARSC_CACHE_DIR`. For offline use, pass `--assets DIRECTORY` (PowerShell `-Assets DIRECTORY`) with the matching ZIP.
+The build or generator installs the locked host compiler on demand. Set `TARSC_AUTO_INSTALL=0` to require an existing copy or `TARSC_OFFLINE=1` to prevent downloads. To install manually, run `sh scripts/install-tarsc.sh` or `.\scripts\install-tarsc.ps1` in Windows PowerShell. The installer verifies the host tool against `tarsc.lock` and shares it through `~/.tars/versions` or `TARSC_CACHE_DIR`. For offline use, pass `--assets DIRECTORY` (PowerShell `-Assets DIRECTORY`) with the matching ZIP.
 
 ## TARS v1 Push Callback
 

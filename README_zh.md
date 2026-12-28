@@ -33,7 +33,7 @@ tokio = { version = "1.35", features = ["full"] }
 
 ## 使用外部 IDL 编译器（预览）
 
-在 Rust 仓库根目录执行 `sh scripts/install-tarsc.sh` 后构建。
+互通示例按需安装 tarsc。离线构建时请提前缓存依赖，并设置环境变量 `TARSC_OFFLINE=1` 或 `CARGO_NET_OFFLINE=true`。
 
 ```bash
 set -e
@@ -41,7 +41,7 @@ unset TARSC_EXECUTABLE TARSC_BIN
 cargo build --locked -p tars-interop
 ```
 
-Cargo 追踪两个环境变量、编译器及 examples/interop/idl 目录树。文件名使用唯一且合法的 Rust 蛇形模块名。生成的同级模块位于 OUT_DIR。默认按项目锁校验 PATH 和缓存中的工具。路径冲突或缺失会失败。使用 --offline 前请缓存依赖。独立的 cross_lang_interop 测试仍需 Go、C++ 及 TARSGO_DIR 和 TARSCPP_INSTALL_DIR 指定的运行时。
+Cargo 追踪编译器环境变量、编译器及 examples/interop/idl 目录树。文件名使用唯一且合法的 Rust 蛇形模块名。生成的同级模块位于 OUT_DIR。默认按项目锁校验 PATH 和缓存中的工具。路径冲突或缺失会失败。使用 --offline 前请缓存依赖。独立的 cross_lang_interop 测试仍需 Go、C++ 及 TARSGO_DIR 和 TARSCPP_INSTALL_DIR 指定的运行时。
 
 ## 快速开始
 
@@ -411,7 +411,7 @@ Function result:
 
 ### 安装 IDL 编译器
 
-首次生成代码前执行 `sh scripts/install-tarsc.sh`，Windows PowerShell 执行 `.\scripts\install-tarsc.ps1`。脚本按 `tarsc.lock` 校验并安装当前主机的编译器。各项目共享 `~/.tars/versions` 或 `TARSC_CACHE_DIR`。离线时追加 `--assets 目录`（PowerShell 用 `-Assets 目录`），提供同批 ZIP。
+构建或生成代码时默认按需安装锁定版本的编译器。设置环境变量 `TARSC_AUTO_INSTALL=0` 可仅使用已安装的工具，设置 `TARSC_OFFLINE=1` 可禁止下载。手动安装可执行 `sh scripts/install-tarsc.sh`，Windows PowerShell 执行 `.\scripts\install-tarsc.ps1`。脚本按 `tarsc.lock` 校验并安装当前主机的编译器。各项目共享 `~/.tars/versions` 或 `TARSC_CACHE_DIR`。离线时追加 `--assets 目录`（PowerShell 用 `-Assets 目录`），提供同批 ZIP。
 
 ## TARS v1 Push Callback
 

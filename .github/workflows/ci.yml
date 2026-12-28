@@ -25,12 +25,9 @@ jobs:
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Install locked host compiler
+      - name: Build workspace
         env:
           TARSC_MIRROR: ${{ vars.TARSC_MIRROR }}
-        run: sh scripts/install-tarsc.sh
-
-      - name: Build workspace
         run: cargo build --workspace --all-targets
 
       - name: Run clippy

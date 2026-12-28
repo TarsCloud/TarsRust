@@ -1,22 +1,28 @@
 // Shared by the build script and the cross-language runner. Use the same
 // absolute executable even when child processes change working directory.
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::fs;
 
 pub fn command(repo: &Path, track: bool) -> Command {
     let mut resolver = if cfg!(windows) {
         let mut cmd = Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive", "-File"])
             .arg(repo.join("scripts/install-tarsc.ps1"))
-            .arg("-Resolve");
+            .arg("-Ensure");
         cmd
     } else {
         let mut cmd = Command::new("sh");
         cmd.arg(repo.join("scripts/install-tarsc.sh"))
-            .arg("--resolve");
+            .arg("--ensure");
         cmd
     };
+    if matches!(
+        std::env::var("CARGO_NET_OFFLINE").as_deref(),
+        Ok("true" | "1")
+    ) {
+        resolver.env("TARSC_OFFLINE", "1");
+    }
     let output = resolver.output().expect("run tarsc resolver");
     assert!(
         output.status.success(),
@@ -30,7 +36,16 @@ pub fn command(repo: &Path, track: bool) -> Command {
     );
     assert!(tool.is_absolute() && tool.is_file(), "Invalid tarsc path");
     if track {
-        for key in ["TARSC_EXECUTABLE", "TARSC_BIN", "TARSC_CACHE_DIR", "PATH"] {
+        for key in [
+            "TARSC_EXECUTABLE",
+            "TARSC_BIN",
+            "TARSC_CACHE_DIR",
+            "TARSC_AUTO_INSTALL",
+            "TARSC_OFFLINE",
+            "TARSC_MIRROR",
+            "CARGO_NET_OFFLINE",
+            "PATH",
+        ] {
             println!("cargo:rerun-if-env-changed={key}");
         }
         for path in [
